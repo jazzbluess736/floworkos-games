@@ -486,6 +486,7 @@ export function VideoClipsModal({
                 <div>
                   <div className="font-semibold text-slate-100">{c.name}</div>
                   <div className="text-[10px] font-mono-num text-slate-400">
+                    <span className="font-black text-sky-300">{(c.format ?? 'webm').toUpperCase()}</span> ·{' '}
                     {c.resolution ? `${c.resolution.toUpperCase()} (${c.width}×${c.height}) · ` : ''}
                     {c.aspect} · {c.durationSec}d · {(c.sizeBytes / 1024 / 1024).toFixed(2)} MB
                   </div>
@@ -502,10 +503,10 @@ export function VideoClipsModal({
                   )}
                   <a
                     href={c.url}
-                    download={`${c.name.replace(/\s+/g, '_')}.webm`}
+                    download={`${c.name.replace(/\s+/g, '_')}.${c.format === 'mp4' ? 'mp4' : 'webm'}`}
                     className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-[11px]"
                   >
-                    <Download className="w-3 h-3" /> Unduh
+                    <Download className="w-3 h-3" /> Unduh {(c.format ?? 'webm').toUpperCase()}
                   </a>
                   <button
                     type="button"

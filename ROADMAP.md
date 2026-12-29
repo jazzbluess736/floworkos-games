@@ -75,3 +75,14 @@ Semua fitur dirancang berjalan **100% di browser modern** (Windows, macOS, Linux
 - [x] 43. **Preset *"1-Klik Rekam Short"***: Satu tombol yang langsung mengacak zona map (tidak berulang), waktu/cuaca, senjata hero, menyalakan `9:16` bersih tanpa teks, mengaktifkan Auto-Director + Wave + Kill-Cam, lalu langsung memulai tempur.
 - [x] 44. **Mode Duel `FFA` / `Team War` / `1 vs Boss`**: Pilihan mode bertempur — *Free-for-All*, *Team War* (Hero + sekutu Roblox tanpa *friendly fire* vs Monster & Gank), serta *1 vs Boss* (Hero vs Boss Monster raksasa).
 
+## J. Mode Tempur & YT Shorts v3 (Aksi Sinematik & Otomasi)
+
+- [x] 45. **Air Drop Parasut dari Langit**: Peti suplai turun dengan parasut & suar asap warna mencolok; saat diambil hero otomatis menyembuhkan HP, memicu shockwave, dan *upgrade* senjata acak.
+- [x] 46. **Hujan Meteor / Airstrike Acak**: Muncul lingkaran merah peringatan di tanah lalu meteor/roket jatuh beruntun dari langit menghajar musuh & memicu ledakan berantai tong merah.
+- [x] 47. **Efek Mental (*Ragdoll Launch*) saat KO**: Musuh/Gank yang KO terpental muter ke udara dengan gravitasi, pantulan tanah, serta jejak asap/api sebelum menghilang.
+- [x] 48. **Mode Kejar-Kejaran (*Boss Chase*)**: Hero berlari lintas map dari pojok ke pojok sambil terus menembak sementara Gank Motor & Boss Monster Raksasa mengejar dari belakang.
+- [x] 49. **Preset Skin & Aura Hero Acak**: Tema warna/aura hero otomatis (Neon, Emas, Api, Bayangan, Cyber) lengkap dengan cincin aura & jejak partikel saat berlari.
+- [x] 50. **Hook Ledakan Detik ke-0**: Begitu Mode Tempur / `1-Klik Short` dimulai, langsung terjadi ledakan pembuka & shockwave sinematik di depan hero agar detik pertama langsung menahan penonton.
+- [x] 51. **Batch Generator 5 Shorts Sekaligus**: Satu tombol merekam 5 klip `9:16` berurutan secara otomatis dengan variasi zona, cuaca, skin/aura, mode (`FFA/Team/Boss/Chase`), dan senjata berbeda.
+
+

@@ -10,18 +10,26 @@ import {
   BATTLE_HERO_MAX_HP_SCALE,
   BATTLE_ZONES,
   DEFAULT_BATTLE_SETTINGS,
+  HERO_SKIN_PRESETS,
   applyBattleDamage,
+  buildBattleBatchShortQueue,
   buildOneClickShortConfig,
+  clampRecordDurationSec,
   computeAimPitch,
+  computeAirDropSpawn,
+  computeAirstrikeTargets,
   computeArenaCoverLayout,
   computeBattleArenaLimit,
   computeBattleMovement,
   computeBattleSpawnPositions,
+  computeBattleTotalKills,
   computeBattleZoneAnchor,
+  computeChaseWaypoints,
   computeShortsFocusCamera,
   computeSniperAimPoint,
   computeWaveConfig,
   findChainExplosionTargets,
+  formatCountdownSec,
   isBattleCombatant,
   isGankMotorAsset,
   isMonsterAsset,
@@ -29,10 +37,13 @@ import {
   pickAutoDirectorPreset,
   pickBattleTarget,
   pickDirectorPhaseDuration,
+  pickHeroSkin,
   pickRandomPatrolPoint,
   pickRivalWeaponId,
   resolveBattleZone,
+  sanitizeHeroUsername,
   stepAutoDirectorState,
+  stepRagdollBody,
   type BattleTargetCandidate,
 } from './battle.ts';
 
@@ -439,8 +450,77 @@ test('buildOneClickShortConfig avoids repeating last zone and picks valid settin
     assert.notEqual(cfg.zone.id, 'corner_nw');
     assert.ok(['siang', 'sore', 'senja', 'malam'].includes(cfg.timeOfDay));
     assert.ok(['none', 'storm', 'neon_party', 'rainbow_rain', 'snow'].includes(cfg.weatherEffect));
-    assert.ok(['ffa', 'team', 'boss'].includes(cfg.battleMode));
+    assert.ok(['ffa', 'team', 'boss', 'chase'].includes(cfg.battleMode));
+    assert.ok(HERO_SKIN_PRESETS.some((s) => s.id === cfg.heroSkin.id));
     assert.ok(cfg.heroWeaponId.length > 0);
   }
+});
+
+test('v3 helpers: Boss Chase, Air Drop, Airstrike, Ragdoll physics, Skins, and Batch 5x Shorts', () => {
+  const chasePts = computeChaseWaypoints(106, 3.3);
+  assert.equal(chasePts.length, 4);
+  for (const p of chasePts) {
+    assert.ok(Math.abs(p.x) > 50 && Math.abs(p.z) > 50);
+  }
+
+  const drop = computeAirDropSpawn({ x: 10, y: 0, z: -15 }, 106, 7.1);
+  assert.ok(drop.startY > 25);
+  assert.ok(Math.abs(drop.x) <= 95 && Math.abs(drop.z) <= 95);
+
+  const strikes = computeAirstrikeTargets([{ x: 40, y: 0, z: 30 }], { x: 0, y: 0, z: 0 }, 106, 3, 2.2);
+  assert.equal(strikes.length, 3);
+  for (const s of strikes) {
+    assert.ok(Math.hypot(s.x, s.z) >= 12);
+  }
+
+  const rag1 = stepRagdollBody({ x: 0, y: 0.2, z: 0 }, { x: 12, y: 14, z: -8 }, { x: 0, y: 0, z: 0 }, { x: 7, y: 5, z: 6 }, 0, 0.05);
+  assert.ok(rag1.pos.y > 0.2 && rag1.pos.x > 0);
+  assert.ok(rag1.rot.x > 0);
+  const bounce = stepRagdollBody({ x: 0, y: 0.05, z: 0 }, { x: 5, y: -12, z: 0 }, { x: 0, y: 0, z: 0 }, { x: 2, y: 2, z: 2 }, 0, 0.05);
+  assert.equal(bounce.pos.y, 0);
+  assert.ok(bounce.vel.y > 0, 'Ragdoll should bounce upward off ground');
+
+  const s1 = pickHeroSkin(1.1, 'neon');
+  assert.notEqual(s1.id, 'neon');
+
+  const queue = buildBattleBatchShortQueue(5, 42.5, 'center', 18);
+  assert.equal(queue.length, 5);
+  for (let i = 1; i < queue.length; i++) {
+    assert.notEqual(queue[i].config.zone.id, queue[i - 1].config.zone.id, 'Consecutive batch clips must use different zones');
+    assert.notEqual(queue[i].config.heroSkin.id, queue[i - 1].config.heroSkin.id, 'Consecutive batch clips must use different skins');
+  }
+
+  // In Chase mode, enemies exclusively hunt hero
+  const hero: BattleTargetCandidate = { id: 'h', assetId: 'roblox_avatar', interaction: 'character', name: 'H', x: 0, y: 0, z: 0, alive: true, isMainHero: true };
+  const rival: BattleTargetCandidate = { id: 'r', assetId: 'roblox_avatar', interaction: 'character', name: 'R', x: 5, y: 0, z: 0, alive: true, isMainHero: false };
+  const gank: BattleTargetCandidate = { id: 'g', assetId: 'gank_motor', interaction: 'vehicle', name: 'G', x: 30, y: 0, z: 0, alive: true, isMainHero: false };
+  const chasePick = pickBattleTarget(gank, [hero, rival, gank], { ...DEFAULT_BATTLE_SETTINGS, active: true, battleMode: 'chase' }, 1);
+  assert.equal(chasePick?.id, 'h');
+});
+
+test('sanitizeHeroUsername and computeBattleTotalKills handle custom names and counts cleanly', () => {
+  assert.equal(sanitizeHeroUsername('  Arka   Pro\n '), 'Arka Pro');
+  assert.equal(sanitizeHeroUsername('VeryLongUsernameHere12345').length, 16);
+  assert.equal(sanitizeHeroUsername('   '), '');
+  assert.equal(
+    computeBattleTotalKills({ heroKos: 4, monsterKos: 2, gankKos: 3, carKos: 1 }),
+    10,
+  );
+  assert.equal(
+    computeBattleTotalKills({ heroKos: 0, monsterKos: 0, gankKos: 0, carKos: 0 }),
+    0,
+  );
+});
+
+test('clampRecordDurationSec and formatCountdownSec handle YT Shorts 59s defaults and bounds', () => {
+  assert.equal(clampRecordDurationSec(undefined), 59);
+  assert.equal(clampRecordDurationSec(NaN), 59);
+  assert.equal(clampRecordDurationSec(2), 5);
+  assert.equal(clampRecordDurationSec(59), 59);
+  assert.equal(clampRecordDurationSec(300), 180);
+  assert.equal(formatCountdownSec(59), '00:59');
+  assert.equal(formatCountdownSec(5.1), '00:06');
+  assert.equal(formatCountdownSec(0), '00:00');
+  assert.equal(formatCountdownSec(125), '02:05');
 });
 

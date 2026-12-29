@@ -11,6 +11,7 @@ import type {
   LightMode,
   LiveStudioSettings,
   QualityLevel,
+  RecordFormat,
   RecordResolution,
   RecordedFrame,
   RecordedLayer,
@@ -145,10 +146,14 @@ import {
   BATTLE_HERO_RESPAWN_SEC,
   BATTLE_MONSTER_MAX_HP_SCALE,
   BATTLE_RIVAL_RESPAWN_SEC,
+  HERO_SKIN_PRESETS,
   applyBattleDamage,
   computeAimPitch,
+  computeAirDropSpawn,
+  computeAirstrikeTargets,
   computeBattleArenaLimit,
   computeBattleMovement,
+  computeChaseWaypoints,
   computeShortsFocusCamera,
   computeSniperAimPoint,
   findChainExplosionTargets,
@@ -159,7 +164,10 @@ import {
   pickBattleTarget,
   pickRandomPatrolPoint,
   pickRivalWeaponId,
+  sanitizeHeroUsername,
+  computeBattleTotalKills,
   stepAutoDirectorState,
+  stepRagdollBody,
   type BattleAgentState,
   type BattleCameraPreset,
   type BattleDirectorAngle,
@@ -197,6 +205,7 @@ import {
   createTerrainDetailTexture,
 } from './proceduralTextures.ts';
 import {
+  getRecordMimeCandidates,
   pickRecordMimeType,
   resolveActiveEngineAudio,
   type EngineAudioCandidate,
@@ -217,7 +226,12 @@ export interface SimulatorViewportHandle {
   enterOrExitVehicle: () => void;
   switchActiveVehicle: (targetId: string) => void;
   toggleTrailerHitch: () => void;
-  startVideoRecording: (aspect: '16:9' | '9:16', resolution?: RecordResolution, customName?: string) => boolean;
+  startVideoRecording: (
+    aspect: '16:9' | '9:16',
+    resolution?: RecordResolution,
+    customName?: string,
+    preferredFormat?: RecordFormat,
+  ) => boolean;
   stopVideoRecording: () => void;
   startLayerRecording: () => void;
   stopLayerRecording: () => RecordedLayer | null;
@@ -292,6 +306,7 @@ export interface SimulatorViewportProps {
   onBattleHud?: (state: BattleHudState | null) => void;
   onHeroHitMarker?: (kind: 'hit' | 'kill') => void;
   onWaveCleared?: (waveNumber: number) => void;
+  onAirDropPickup?: () => void;
 }
 
 const PAINT_COLORS = [
@@ -345,7 +360,12 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
       enterOrExitVehicle: () => void;
       switchActiveVehicle: (targetId: string) => void;
       toggleTrailerHitch: () => void;
-      startVideoRecording: (aspect: '16:9' | '9:16', resolution?: RecordResolution, customName?: string) => boolean;
+      startVideoRecording: (
+        aspect: '16:9' | '9:16',
+        resolution?: RecordResolution,
+        customName?: string,
+        preferredFormat?: RecordFormat,
+      ) => boolean;
       stopVideoRecording: () => void;
       startLayerRecording: () => void;
       stopLayerRecording: () => RecordedLayer | null;
@@ -366,8 +386,8 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
       enterOrExitVehicle: () => sceneApiRef.current?.enterOrExitVehicle(),
       switchActiveVehicle: (targetId) => sceneApiRef.current?.switchActiveVehicle(targetId),
       toggleTrailerHitch: () => sceneApiRef.current?.toggleTrailerHitch(),
-      startVideoRecording: (aspect, res, customName) =>
-        sceneApiRef.current?.startVideoRecording(aspect, res, customName) ?? false,
+      startVideoRecording: (aspect, res, customName, preferredFormat) =>
+        sceneApiRef.current?.startVideoRecording(aspect, res, customName, preferredFormat) ?? false,
       stopVideoRecording: () => sceneApiRef.current?.stopVideoRecording(),
       startLayerRecording: () => sceneApiRef.current?.startLayerRecording(),
       stopLayerRecording: () => sceneApiRef.current?.stopLayerRecording() ?? null,
@@ -1563,6 +1583,158 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
       let battleActiveDirectorAngle: BattleDirectorAngle = 'wide';
       let battleEffectiveCamPreset: BattleCameraPreset = 'wide';
       const detonatedBarrelIds = new Set<string>();
+      // v3: KO Ragdoll launch bodies, Air Drop parachute, Airstrike/Meteor rings, Hero Skin aura, Opening Hook & Boss Chase
+      const battleRagdollMap = new Map<
+        string,
+        { vel: { x: number; y: number; z: number }; rot: { x: number; y: number; z: number }; angVel: { x: number; y: number; z: number }; until: number }
+      >();
+      let battleHookDone = false;
+      let battleHookTriggerAt = 0.55;
+      let battleStartElapsed = 0;
+      let battleNextAirDropAt = 4.2;
+      let battleNextAirstrikeAt = 3.2;
+      let battleChaseIdx = 0;
+      let battleChasePts: Array<{ x: number; z: number }> = [];
+      let latestBattleOverlayHud: {
+        username: string;
+        hpPct: number;
+        kills: number;
+        wave: number;
+        mode: string;
+        enemiesLeft: number;
+      } | null = null;
+
+      // Hero glowing Aura ring (tinted per HeroSkinPreset)
+      const heroAuraGeo = new THREE.RingGeometry(1.15, 1.85, 32);
+      heroAuraGeo.rotateX(-Math.PI / 2);
+      const heroAuraMat = new THREE.MeshBasicMaterial({
+        color: '#22d3ee',
+        transparent: true,
+        opacity: 0.65,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
+      const heroAuraRing = new THREE.Mesh(heroAuraGeo, heroAuraMat);
+      heroAuraRing.visible = false;
+      scene.add(heroAuraRing);
+
+      // Parachute Air Drop Supply Crate visual group
+      const airDropGroup = new THREE.Group();
+      const adCrateMat = new THREE.MeshStandardMaterial({
+        color: '#38bdf8',
+        emissive: '#0284c7',
+        emissiveIntensity: 0.55,
+        roughness: 0.35,
+        metalness: 0.4,
+      });
+      const adCrate = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.7, 2.1), adCrateMat);
+      adCrate.position.y = 0.85;
+      adCrate.castShadow = true;
+      airDropGroup.add(adCrate);
+      const adCross = new THREE.Mesh(
+        new THREE.BoxGeometry(2.18, 0.35, 2.18),
+        new THREE.MeshBasicMaterial({ color: '#facc15' }),
+      );
+      adCross.position.y = 0.85;
+      airDropGroup.add(adCross);
+      const adCanopy = new THREE.Group();
+      const canopyMat = new THREE.MeshStandardMaterial({
+        color: '#f97316',
+        emissive: '#ea580c',
+        emissiveIntensity: 0.25,
+        side: THREE.DoubleSide,
+        roughness: 0.5,
+      });
+      const canopyDome = new THREE.Mesh(
+        new THREE.SphereGeometry(2.6, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.55),
+        canopyMat,
+      );
+      canopyDome.position.y = 4.2;
+      adCanopy.add(canopyDome);
+      const ropeMat = new THREE.LineBasicMaterial({ color: '#e2e8f0' });
+      [
+        [-0.95, 0.95],
+        [0.95, 0.95],
+        [-0.95, -0.95],
+        [0.95, -0.95],
+      ].forEach(([rx, rz]) => {
+        const rg = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(rx, 1.65, rz),
+          new THREE.Vector3(rx * 2.3, 4.4, rz * 2.3),
+        ]);
+        adCanopy.add(new THREE.Line(rg, ropeMat));
+      });
+      airDropGroup.add(adCanopy);
+      const adBeaconMat = new THREE.MeshBasicMaterial({
+        color: '#38bdf8',
+        transparent: true,
+        opacity: 0.72,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
+      const adBeaconRing = new THREE.Mesh(new THREE.RingGeometry(2.0, 2.85, 28), adBeaconMat);
+      adBeaconRing.rotation.x = -Math.PI / 2;
+      adBeaconRing.position.y = 0.14;
+      airDropGroup.add(adBeaconRing);
+      airDropGroup.visible = false;
+      scene.add(airDropGroup);
+      let activeAirDrop: { x: number; y: number; z: number; groundY: number; landed: boolean; color: string; spawnedAt: number } | null = null;
+
+      // Pool of 4 Meteor / Airstrike warning rings + falling fireballs
+      const airstrikes: Array<{
+        active: boolean;
+        x: number;
+        z: number;
+        groundY: number;
+        radius: number;
+        startAt: number;
+        impactAt: number;
+        ring: THREE.Mesh;
+        ringMat: THREE.MeshBasicMaterial;
+        meteor: THREE.Mesh;
+      }> = [];
+      const strikeRingGeo = new THREE.RingGeometry(0.62, 1.0, 32);
+      strikeRingGeo.rotateX(-Math.PI / 2);
+      const meteorGeo = new THREE.IcosahedronGeometry(1.35, 1);
+      for (let i = 0; i < 4; i++) {
+        const rMat = new THREE.MeshBasicMaterial({
+          color: '#ef4444',
+          transparent: true,
+          opacity: 0.85,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        });
+        const ring = new THREE.Mesh(strikeRingGeo, rMat);
+        ring.visible = false;
+        scene.add(ring);
+        const meteor = new THREE.Mesh(
+          meteorGeo,
+          new THREE.MeshStandardMaterial({
+            color: '#fb923c',
+            emissive: '#ef4444',
+            emissiveIntensity: 2.2,
+            roughness: 0.3,
+          }),
+        );
+        meteor.visible = false;
+        scene.add(meteor);
+        airstrikes.push({
+          active: false,
+          x: 0,
+          z: 0,
+          groundY: 0,
+          radius: 6.5,
+          startAt: 0,
+          impactAt: 0,
+          ring,
+          ringMat: rMat,
+          meteor,
+        });
+      }
+
       const sniperSightGeo = new THREE.BufferGeometry().setFromPoints([
         new THREE.Vector3(),
         new THREE.Vector3(0, 1, 0),
@@ -1852,6 +2024,8 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
       let recordStartMs = 0;
       let recordAspect: '16:9' | '9:16' = '16:9';
       let recordResolution: RecordResolution = '1080p';
+      let recordFormat: RecordFormat = 'mp4';
+      let recordMimeType = 'video/webm';
       let recordWidth = 1920;
       let recordHeight = 1080;
       let recordCanvas: HTMLCanvasElement | null = null;
@@ -1941,6 +2115,10 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
           rescueSubtitle: curP.rescueModeActive ? curP.rescueSubtitle ?? null : null,
           eduPopup: curP.eduPopup ?? null,
           quizBanner: curP.quizBanner ?? null,
+          battleHud:
+            curP.battleSettings?.active && curP.battleSettings.showBattleHud !== false
+              ? latestBattleOverlayHud
+              : null,
         });
       };
 
@@ -3273,7 +3451,7 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
             propsRef.current.onToast('Tidak ada trailer di dekat kendaraan.');
           }
         },
-        startVideoRecording: (aspect, resolution = '1080p', customName) => {
+        startVideoRecording: (aspect, resolution = '1080p', customName, preferredFormat = 'mp4') => {
           if (typeof MediaRecorder === 'undefined') {
             propsRef.current.onToast('Browser tidak mendukung rekam video kanvas.');
             return false;
@@ -3315,20 +3493,43 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
               ...videoStream.getVideoTracks(),
               ...audioTracks,
             ]);
-            const mime = pickRecordMimeType((m) => MediaRecorder.isTypeSupported(m));
-            const recorderOpts: MediaRecorderOptions = {
-              mimeType: mime,
-              videoBitsPerSecond: dims.bitrate,
-            };
-            if (audioTracks.length > 0) {
-              recorderOpts.audioBitsPerSecond = 128_000;
+            const candidates = getRecordMimeCandidates(preferredFormat).filter((m) =>
+              MediaRecorder.isTypeSupported(m),
+            );
+            const fallbackMime = pickRecordMimeType((m) => MediaRecorder.isTypeSupported(m));
+            const tryList = candidates.length > 0 ? candidates : [fallbackMime];
+            let chosenRecorder: MediaRecorder | null = null;
+            let chosenMime = 'video/webm';
+            for (const candidate of tryList) {
+              try {
+                const recorderOpts: MediaRecorderOptions = {
+                  mimeType: candidate,
+                  videoBitsPerSecond: dims.bitrate,
+                };
+                if (audioTracks.length > 0) {
+                  recorderOpts.audioBitsPerSecond = 128_000;
+                }
+                chosenRecorder = new MediaRecorder(stream, recorderOpts);
+                chosenMime = candidate;
+                break;
+              } catch {
+                // Try next codec candidate (e.g. if video-only avc1 rejects audio track)
+              }
             }
-            mediaRecorder = new MediaRecorder(stream, recorderOpts);
+            if (!chosenRecorder) {
+              chosenRecorder = new MediaRecorder(stream, { videoBitsPerSecond: dims.bitrate });
+              chosenMime = chosenRecorder.mimeType || 'video/webm';
+            }
+            mediaRecorder = chosenRecorder;
+            recordMimeType = chosenMime;
+            recordFormat = chosenMime.startsWith('video/mp4') ? 'mp4' : 'webm';
             mediaRecorder.ondataavailable = (ev) => {
               if (ev.data.size > 0) recordedChunks.push(ev.data);
             };
             mediaRecorder.onstop = () => {
-              const blob = new Blob(recordedChunks, { type: 'video/webm' });
+              const actualType = recordMimeType.startsWith('video/mp4') ? 'video/mp4' : 'video/webm';
+              const actualFmt: RecordFormat = actualType === 'video/mp4' ? 'mp4' : 'webm';
+              const blob = new Blob(recordedChunks, { type: actualType });
               const url = URL.createObjectURL(blob);
               const durationSec = Math.max(1, Math.round((Date.now() - recordStartMs) / 1000));
               const savedName = recordCustomName;
@@ -3348,6 +3549,8 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
                 url,
                 aspect: recordAspect,
                 resolution: recordResolution,
+                format: actualFmt,
+                mimeType: recordMimeType,
                 width: recordWidth,
                 height: recordHeight,
                 durationSec,
@@ -3356,12 +3559,21 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
               });
             };
             recordStartMs = Date.now();
+            // Re-arm opening hook blast slightly after recording begins so frame 0-1s captures the explosion!
+            if (propsRef.current.battleSettings?.active && propsRef.current.battleSettings.openingHook !== false) {
+              battleHookDone = false;
+              battleHookTriggerAt = clockElapsed - battleStartElapsed + 0.25;
+            }
             mediaRecorder.start(250);
             const resLabel = resolution.toUpperCase();
+            const fmtLabel = recordFormat.toUpperCase();
+            const fellBack = preferredFormat === 'mp4' && recordFormat !== 'mp4';
             propsRef.current.onToast(
-              dims.clamped || isSoftwareGl
-                ? `Rekam ${resLabel} (${aspect}) dimulai (crop proporsional).`
-                : `Rekam ${resLabel} (${dims.width}×${dims.height}) proporsional dimulai!`,
+              fellBack
+                ? `Browser belum mendukung MP4 langsung — rekam ${resLabel} (${aspect}) sebagai WebM.`
+                : dims.clamped || isSoftwareGl
+                  ? `Rekam ${fmtLabel} ${resLabel} (${aspect}) dimulai.`
+                  : `Rekam ${fmtLabel} ${resLabel} (${dims.width}×${dims.height}) dimulai!`,
             );
             return true;
           } catch {
@@ -4843,6 +5055,7 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
           battleStats.deaths = 0;
           battleStats.lastEvent = battleCfg?.activeZoneLabel ? `ZONA: ${battleCfg.activeZoneLabel.toUpperCase()}` : 'MODE TEMPUR DIMULAI!';
           battleAgentMap.clear();
+          battleHudEmitAt = -999;
           battleCamInit = false;
           battleLastCamPreset = '';
           battleLastZoneKey = '';
@@ -4857,6 +5070,23 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
             battleCfg?.cameraPreset === 'top' ? 'wide' : (battleCfg?.cameraPreset ?? 'wide');
           battleEffectiveCamPreset = battleCfg?.cameraPreset ?? 'wide';
           detonatedBarrelIds.clear();
+          battleRagdollMap.clear();
+          battleHookDone = false;
+          battleStartElapsed = clockElapsed;
+          battleNextAirDropAt = clockElapsed + 3.8;
+          battleNextAirstrikeAt = clockElapsed + 2.8;
+          battleChaseIdx = 0;
+          battleChasePts = computeChaseWaypoints(
+            computeBattleArenaLimit(cur.terrain.size, battleCfg?.wideSpread ?? true),
+            clockElapsed + Math.random() * 10,
+          );
+          activeAirDrop = null;
+          airDropGroup.visible = false;
+          airstrikes.forEach((s) => {
+            s.active = false;
+            s.ring.visible = false;
+            s.meteor.visible = false;
+          });
         }
         if (!battleActiveNow && battleWasActive) {
           battleCamInit = false;
@@ -4872,11 +5102,22 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
             if (be) {
               be.rig.root.visible = be.meta.visible;
               be.shadowDisc.visible = be.meta.visible;
+              be.rig.root.rotation.x = 0;
+              be.rig.root.rotation.z = 0;
               be.rig.bodyGroup.rotation.z = 0;
               be.rig.bodyGroup.position.y = 0;
             }
           });
           battleAgentMap.clear();
+          battleRagdollMap.clear();
+          activeAirDrop = null;
+          airDropGroup.visible = false;
+          heroAuraRing.visible = false;
+          airstrikes.forEach((s) => {
+            s.active = false;
+            s.ring.visible = false;
+            s.meteor.visible = false;
+          });
           battleLockedTargetId = null;
           battlePrevSniperTargetId = null;
           sniperSightLine.visible = false;
@@ -4993,6 +5234,31 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
               return;
             }
             const heroScored = shooterId === heroId;
+            // Launch dramatic tumbling KO ragdoll instead of disappearing immediately!
+            if (battleCfg.ragdollKo !== false) {
+              const koEntry = rigMap.get(targetId);
+              if (koEntry) {
+                const src = shooterId ? rigMap.get(shooterId)?.rig.root.position : undefined;
+                const dx = src ? koEntry.rig.root.position.x - src.x : (Math.random() - 0.5) * 2;
+                const dz = src ? koEntry.rig.root.position.z - src.z : (Math.random() - 0.5) * 2;
+                const len = Math.hypot(dx, dz) || 1;
+                const kick = targetMeta.isBoss ? 14 : 21;
+                battleRagdollMap.set(targetId, {
+                  vel: {
+                    x: (dx / len) * kick + (Math.random() - 0.5) * 6,
+                    y: targetMeta.isBoss ? 13 : 16 + Math.random() * 5,
+                    z: (dz / len) * kick + (Math.random() - 0.5) * 6,
+                  },
+                  rot: { x: 0, y: koEntry.rig.root.rotation.y, z: 0 },
+                  angVel: {
+                    x: (Math.random() > 0.5 ? 1 : -1) * (8 + Math.random() * 5),
+                    y: (Math.random() - 0.5) * 9,
+                    z: (Math.random() > 0.5 ? 1 : -1) * (7 + Math.random() * 5),
+                  },
+                  until: clockElapsed + (targetMeta.isBoss ? 1.55 : 1.15),
+                });
+              }
+            }
             if (heroScored) {
               battleLastKoAt = clockElapsed;
               emitHitMarker('kill');
@@ -5339,6 +5605,32 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
             }
 
             if (agent.respawnAt !== null) {
+              const rag = battleRagdollMap.get(id);
+              if (rag && clockElapsed < rag.until) {
+                const gy = sampleWorldGround(cur.terrain, objs, entry.rig.root.position.x, entry.rig.root.position.z);
+                const stepped = stepRagdollBody(
+                  entry.rig.root.position,
+                  rag.vel,
+                  rag.rot,
+                  rag.angVel,
+                  gy + 0.5,
+                  dt,
+                );
+                rag.vel = stepped.vel;
+                rag.rot = stepped.rot;
+                entry.rig.root.position.set(stepped.pos.x, stepped.pos.y, stepped.pos.z);
+                entry.rig.root.rotation.set(stepped.rot.x, stepped.rot.y, stepped.rot.z);
+                entry.rig.root.visible = true;
+                entry.shadowDisc.position.set(stepped.pos.x, gy + 0.04, stepped.pos.z);
+                if (Math.random() < 0.45) {
+                  realisticVfx.emitSmoke(entry.rig.root.position, '#64748b', 1, 0.72, 0.42);
+                  realisticVfx.emitSparks(entry.rig.root.position, 2, 0.65);
+                }
+                continue;
+              }
+              battleRagdollMap.delete(id);
+              entry.rig.root.rotation.x = 0;
+              entry.rig.root.rotation.z = 0;
               entry.rig.root.visible = false;
               entry.shadowDisc.visible = false;
               const isWaveEnemy = battleCfg.waveMode && !isHero && entry.meta.battleTeam !== 'hero';
@@ -5411,9 +5703,32 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
               battleHeroTargetEntry = targetEntry;
             }
 
+            const isChaseMode = battleCfg.battleMode === 'chase';
+            if (isHero && isChaseMode && battleChasePts.length > 0) {
+              const cp = battleChasePts[battleChaseIdx % battleChasePts.length];
+              if (Math.hypot(cp.x - entry.rig.root.position.x, cp.z - entry.rig.root.position.z) < 18) {
+                battleChaseIdx = (battleChaseIdx + 1) % battleChasePts.length;
+              }
+              const nextCp = battleChasePts[battleChaseIdx % battleChasePts.length];
+              agent.patrolX = nextCp.x;
+              agent.patrolZ = nextCp.z;
+            }
             const heroBracingSniper = isHero && heroSniperActive && Boolean(targetEntry) && battleEffectiveCamPreset === 'sniper';
-            const cruiseSpd = isGank ? 25 : isMonster ? 15.5 : heroBracingSniper ? 1.2 : isHero ? (heroSniperActive ? 10 : 20.5) : 17.5;
+            const cruiseSpd = isGank
+              ? (isChaseMode ? 26 : 25)
+              : isMonster
+                ? (isChaseMode ? 19.5 : 15.5)
+                : heroBracingSniper
+                  ? 1.2
+                  : isHero
+                    ? (isChaseMode ? 23.5 : heroSniperActive ? 10 : 20.5)
+                    : 17.5;
             const shootRange = isHero && heroSniperActive ? Math.max(190, arenaLimit * 1.65) : isMonster ? 54 : isGank ? 50 : 52;
+            const effMoveMode: BattleMoveMode = heroBracingSniper
+              ? 'chase'
+              : isChaseMode
+                ? (isHero ? 'roam_fire' : 'chase')
+                : (agent.moveMode ?? 'roam_fire');
             const move = computeBattleMovement(
               entry.rig.root.position,
               entry.rig.root.rotation.y,
@@ -5424,7 +5739,7 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
               dt,
               arenaLimit,
               shootRange,
-              heroBracingSniper ? 'chase' : (agent.moveMode ?? 'roam_fire'),
+              effMoveMode,
             );
 
             // Soft anti-clump repulsion so fighters never bunch up in one spot
@@ -5532,6 +5847,196 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
             }
           }
 
+          // #50 Opening Hook Explosion timed to fire right after auto-record starts so Shorts capture it!
+          if (!battleHookDone && battleCfg.openingHook !== false && battleHeroEntry && clockElapsed - battleStartElapsed >= battleHookTriggerAt) {
+            battleHookDone = true;
+            const hp = battleHeroEntry.rig.root.position;
+            const hy = battleHeroEntry.rig.root.rotation.y;
+            const hx = hp.x - Math.sin(hy) * 16;
+            const hz = hp.z - Math.cos(hy) * 16;
+            const hgy = sampleWorldGround(cur.terrain, objs, hx, hz);
+            const hookPos = new THREE.Vector3(hx, hgy + 0.6, hz);
+            realisticVfx.emitExplosionPlume(hookPos);
+            realisticVfx.emitFlame(hookPos, 2.2, 1.3);
+            realisticVfx.emitSparks(hookPos, 28, 1.9);
+            weaponFx.spawnWave(hookPos, 18, 0.72, '#f97316');
+            cameraShake = Math.max(cameraShake, 0.48);
+            cur.audioEngine.playExplosion(0.85, { priority: true, distanceScale: 1 });
+          }
+
+          // #49 Hero Glowing Skin Aura Ring & Running Particle Trail
+          if (battleHeroEntry && battleHeroEntry.rig.root.visible) {
+            const skinPreset =
+              HERO_SKIN_PRESETS.find((s) => s.id === battleCfg.heroSkin) ?? HERO_SKIN_PRESETS[1];
+            heroAuraMat.color.set(skinPreset.auraColor);
+            const pulse = 1 + Math.sin(clockElapsed * 6.5) * 0.14;
+            heroAuraRing.position.set(
+              battleHeroEntry.rig.root.position.x,
+              battleHeroEntry.rig.root.position.y + 0.24,
+              battleHeroEntry.rig.root.position.z,
+            );
+            heroAuraRing.scale.setScalar(pulse);
+            heroAuraRing.rotation.y += dt * 1.4;
+            heroAuraRing.visible = battleEffectiveCamPreset !== 'sniper';
+            if (Math.random() < 0.26 && battleEffectiveCamPreset !== 'sniper') {
+              realisticVfx.emitMist(battleHeroEntry.rig.root.position, skinPreset.trailColor, 1, 0.55);
+            }
+          } else {
+            heroAuraRing.visible = false;
+          }
+
+          // #45 Parachute Air Drop Supply Crate
+          if (battleCfg.airDrops !== false && battleHeroEntry) {
+            if (!activeAirDrop && clockElapsed >= battleNextAirDropAt) {
+              const sp = computeAirDropSpawn(battleHeroEntry.rig.root.position, arenaLimit, clockElapsed * 3.1);
+              const gy = sampleWorldGround(cur.terrain, objs, sp.x, sp.z);
+              activeAirDrop = {
+                x: sp.x,
+                y: sp.startY,
+                z: sp.z,
+                groundY: gy,
+                landed: false,
+                color: sp.color,
+                spawnedAt: clockElapsed,
+              };
+              adCrateMat.color.set(sp.color);
+              adCrateMat.emissive.set(sp.color);
+              adBeaconMat.color.set(sp.color);
+              adCanopy.visible = true;
+              airDropGroup.visible = true;
+            }
+            if (activeAirDrop) {
+              if (!activeAirDrop.landed) {
+                activeAirDrop.y = Math.max(activeAirDrop.groundY, activeAirDrop.y - dt * 7.8);
+                if (Math.random() < 0.45) {
+                  realisticVfx.emitSmoke(
+                    new THREE.Vector3(activeAirDrop.x, activeAirDrop.y + 1.4, activeAirDrop.z),
+                    activeAirDrop.color,
+                    1,
+                    0.95,
+                    0.5,
+                  );
+                }
+                if (activeAirDrop.y <= activeAirDrop.groundY + 0.05) {
+                  activeAirDrop.landed = true;
+                  adCanopy.visible = false;
+                  weaponFx.spawnWave(new THREE.Vector3(activeAirDrop.x, activeAirDrop.groundY, activeAirDrop.z), 9, 0.5, activeAirDrop.color);
+                }
+              }
+              airDropGroup.position.set(activeAirDrop.x, activeAirDrop.y, activeAirDrop.z);
+              adCrate.rotation.y += dt * 0.9;
+              adBeaconRing.scale.setScalar(1 + Math.sin(clockElapsed * 6) * 0.25);
+
+              const distHero = Math.hypot(
+                battleHeroEntry.rig.root.position.x - activeAirDrop.x,
+                battleHeroEntry.rig.root.position.z - activeAirDrop.z,
+              );
+              if ((activeAirDrop.landed && distHero < 8.5) || clockElapsed - activeAirDrop.spawnedAt > 24) {
+                if (activeAirDrop.landed && distHero < 8.5) {
+                  const pt = new THREE.Vector3(activeAirDrop.x, activeAirDrop.groundY + 1, activeAirDrop.z);
+                  weaponFx.spawnWave(pt, 16, 0.65, '#facc15');
+                  realisticVfx.emitSparks(pt, 26, 1.7);
+                  const hBag = heroId ? battleAgentMap.get(heroId) : undefined;
+                  if (hBag) hBag.hp = 1.0;
+                  cur.audioEngine.playExplosion(0.55, { priority: true, distanceScale: 1 });
+                  cur.onAirDropPickup?.();
+                  emitHitMarker('kill');
+                }
+                activeAirDrop = null;
+                airDropGroup.visible = false;
+                battleNextAirDropAt = clockElapsed + 11;
+              }
+            }
+          } else {
+            airDropGroup.visible = false;
+            activeAirDrop = null;
+          }
+
+          // #46 Meteor / Airstrike Barrage with pulsing red ground warning rings
+          if (battleCfg.airstrikeMode !== false && battleHeroEntry) {
+            if (clockElapsed >= battleNextAirstrikeAt && airstrikes.every((s) => !s.active)) {
+              const enemyPts: Array<{ x: number; y: number; z: number }> = [];
+              for (const [cid, ce] of combatantEntries) {
+                if (cid !== heroId && ce.rig.root.visible) {
+                  enemyPts.push({ x: ce.rig.root.position.x, y: ce.rig.root.position.y, z: ce.rig.root.position.z });
+                }
+              }
+              const targets = computeAirstrikeTargets(enemyPts, battleHeroEntry.rig.root.position, arenaLimit, 3, clockElapsed * 2.3);
+              targets.forEach((t, i) => {
+                const slot = airstrikes[i];
+                if (!slot) return;
+                const gy = sampleWorldGround(cur.terrain, objs, t.x, t.z);
+                slot.active = true;
+                slot.x = t.x;
+                slot.z = t.z;
+                slot.groundY = gy;
+                slot.radius = t.radius;
+                slot.startAt = clockElapsed + i * 0.25;
+                slot.impactAt = slot.startAt + 1.55;
+                slot.ring.position.set(t.x, gy + 0.16, t.z);
+                slot.ring.scale.setScalar(t.radius);
+                slot.ring.visible = true;
+                slot.meteor.visible = false;
+              });
+              battleNextAirstrikeAt = clockElapsed + 9.5 + Math.random() * 4;
+            }
+            for (const s of airstrikes) {
+              if (!s.active) continue;
+              const progress = (clockElapsed - s.startAt) / Math.max(0.1, s.impactAt - s.startAt);
+              if (progress < 0) continue;
+              s.ring.scale.setScalar(s.radius * Math.max(0.28, 1 - progress * 0.72));
+              s.ringMat.opacity = 0.45 + Math.sin(clockElapsed * 22) * 0.35;
+              if (progress > 0.35 && progress < 1) {
+                const mY = s.groundY + (1 - (progress - 0.35) / 0.65) * 62;
+                s.meteor.position.set(s.x, mY, s.z);
+                s.meteor.rotation.x += dt * 9;
+                s.meteor.rotation.z += dt * 7;
+                s.meteor.visible = true;
+                if (Math.random() < 0.7) {
+                  realisticVfx.emitFlame(s.meteor.position, 1.3, 0.9);
+                  realisticVfx.emitSmoke(s.meteor.position, '#475569', 1, 1.1, 0.5);
+                }
+              }
+              if (clockElapsed >= s.impactAt) {
+                s.active = false;
+                s.ring.visible = false;
+                s.meteor.visible = false;
+                const imp = new THREE.Vector3(s.x, s.groundY + 0.3, s.z);
+                realisticVfx.emitExplosionPlume(imp);
+                realisticVfx.emitFlame(imp, 2.4, 1.4);
+                realisticVfx.emitSparks(imp, 28, 1.9);
+                weaponFx.spawnWave(imp, s.radius * 2.1, 0.68, '#ef4444');
+                cameraShake = Math.max(cameraShake, 0.45);
+                const dCam = camera.position.distanceTo(imp);
+                if (dCam < 95) cur.audioEngine.playExplosion(0.75, { priority: false, distanceScale: Math.max(0.15, 1 - dCam / 100) });
+                rigMap.forEach((o, oid) => {
+                  if (!o.rig.root.visible) return;
+                  const dist = o.rig.root.position.distanceTo(imp);
+                  if (dist > s.radius + 2.5) return;
+                  if (o.meta.isExplosiveBarrel && !detonatedBarrelIds.has(oid)) {
+                    detonateExplosiveBarrel(oid, heroId ?? '', 0);
+                  } else if (isBattleCombatant(o.meta) && oid !== heroId) {
+                    const bag = battleAgentMap.get(oid);
+                    if (bag && bag.respawnAt === null) {
+                      const dr = applyBattleDamage(bag.hp, false, 1.6, clockElapsed, BATTLE_RIVAL_RESPAWN_SEC, false, getHpScale(o.meta, oid));
+                      bag.hp = dr.nextHp;
+                      bag.respawnAt = dr.respawnAt;
+                      if (dr.justKo) {
+                        recordBattleKo(o.meta, oid, heroId ?? '', 'METEOR', o.rig.root.position, false);
+                      }
+                    }
+                  }
+                });
+              }
+            }
+          } else {
+            airstrikes.forEach((s) => {
+              s.active = false;
+              s.ring.visible = false;
+              s.meteor.visible = false;
+            });
+          }
+
           if (
             battleCfg.waveMode &&
             !battleWaveClearedPending &&
@@ -5542,9 +6047,21 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
             cur.onWaveCleared?.(battleCfg.waveNumber ?? 1);
           }
 
+          const heroBagLive = heroId ? battleAgentMap.get(heroId) : undefined;
+          const totalKillsLive = computeBattleTotalKills(battleStats);
+          const heroHpPctLive = Math.round((heroBagLive?.hp ?? 1) * 100);
+          const cleanUsername = sanitizeHeroUsername(battleCfg.heroUsername);
+          latestBattleOverlayHud = {
+            username: cleanUsername || 'PLAYER',
+            hpPct: heroHpPctLive,
+            kills: totalKillsLive,
+            wave: battleCfg.waveNumber ?? 1,
+            mode: battleCfg.battleMode ?? 'ffa',
+            enemiesLeft: rivalAliveCount + monsterAliveCount + gankAliveCount,
+          };
+
           if (clockElapsed - battleHudEmitAt >= 0.2) {
             battleHudEmitAt = clockElapsed;
-            const heroBag = heroId ? battleAgentMap.get(heroId) : undefined;
             const sniperDistanceM =
               battleHeroEntry && battleHeroTargetEntry
                 ? Math.round(battleHeroEntry.rig.root.position.distanceTo(battleHeroTargetEntry.rig.root.position))
@@ -5552,7 +6069,7 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
             cur.onBattleHud?.({
               active: true,
               heroName: battleHeroEntry?.meta.name ?? 'Roblox',
-              heroHpPct: Math.round((heroBag?.hp ?? 1) * 100),
+              heroHpPct: heroHpPctLive,
               heroKos: battleStats.heroKos,
               monsterKos: battleStats.monsterKos,
               gankKos: battleStats.gankKos,
@@ -5570,6 +6087,9 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
               battleMode: battleCfg.battleMode ?? 'ffa',
               waveNumber: battleCfg.waveNumber ?? 1,
               autoDirector: Boolean(battleCfg.autoDirector),
+              heroUsername: cleanUsername || 'PLAYER',
+              totalKills: totalKillsLive,
+              showBattleHud: battleCfg.showBattleHud !== false,
             });
           }
         }

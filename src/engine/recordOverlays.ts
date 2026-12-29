@@ -25,6 +25,14 @@ export interface RecordOverlayState {
     targetColor: string;
     score: number;
   } | null;
+  battleHud?: {
+    username: string;
+    hpPct: number;
+    kills: number;
+    wave: number;
+    mode: string;
+    enemiesLeft: number;
+  } | null;
 }
 
 export interface OverlayLayoutMetrics {
@@ -543,4 +551,74 @@ export function drawStudioOverlaysOnCanvas(
       },
     );
   }
+
+  // 8. Compact Battle Top HUD (custom username, HP bar, Kills, Wave/Mode) — zero Indonesian text
+  if (state.battleHud) {
+    const bh = state.battleHud;
+    const hpClamped = Math.max(0, Math.min(100, Math.round(bh.hpPct)));
+    const hpColor = hpClamped > 55 ? '#22c55e' : hpClamped > 25 ? '#f59e0b' : '#f43f5e';
+    const barW = Math.min(m.contentMaxW, Math.round((state.isPortrait ? 920 : 860) * s));
+    const barH = Math.round((state.isPortrait ? 104 : 82) * s);
+    const bx = m.centerX - barW / 2;
+    const by = state.isPortrait ? Math.round(h * 0.048) : Math.round(h * 0.032);
+    const padX = Math.round(24 * s);
+    const radius = Math.round(barH * 0.32);
+
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.48)';
+    ctx.shadowBlur = Math.round(18 * s);
+    drawRoundedRect(ctx, bx, by, barW, barH, radius);
+    ctx.fillStyle = 'rgba(9, 14, 24, 0.84)';
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.lineWidth = Math.max(1.5, Math.round(3 * s));
+    ctx.strokeStyle = hpClamped > 25 ? 'rgba(148, 163, 184, 0.45)' : 'rgba(244, 63, 94, 0.9)';
+    ctx.stroke();
+
+    const rowY = by + barH * 0.36;
+    const hpTrackY = by + barH * 0.67;
+    const hpTrackH = Math.max(8, Math.round(barH * 0.2));
+    const hpTrackW = barW - padX * 2;
+    const hpTrackX = bx + padX;
+
+    // Username + Mode/Wave tag on left
+    const tagFont = Math.max(13, Math.round(barH * 0.27));
+    const rawUser = bh.username.trim();
+    const displayUser = rawUser ? rawUser.toUpperCase() : 'PLAYER';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#38bdf8';
+    ctx.font = `900 ${tagFont}px sans-serif`;
+    ctx.fillText(`@${displayUser}`, hpTrackX, rowY, hpTrackW * 0.48);
+
+    // Kill badge + Enemies left + Wave/Mode pill on right
+    const badgeFont = Math.max(12, Math.round(barH * 0.24));
+    ctx.textAlign = 'right';
+    ctx.font = `900 ${badgeFont}px sans-serif`;
+    const modeTag = bh.mode === 'chase' ? 'CHASE' : bh.mode === 'boss' ? 'BOSS' : `W${Math.max(1, bh.wave)}`;
+    const rightSummary = `KO ${bh.kills}   •   ${bh.enemiesLeft} LEFT   •   ${modeTag}`;
+    ctx.fillStyle = '#fde68a';
+    ctx.fillText(rightSummary, bx + barW - padX, rowY, hpTrackW * 0.56);
+
+    // HP bar background track
+    drawRoundedRect(ctx, hpTrackX, hpTrackY, hpTrackW, hpTrackH, hpTrackH / 2);
+    ctx.fillStyle = 'rgba(30, 41, 59, 0.95)';
+    ctx.fill();
+
+    // HP bar fill
+    if (hpClamped > 0) {
+      const fillW = Math.max(hpTrackH, Math.round((hpTrackW * hpClamped) / 100));
+      drawRoundedRect(ctx, hpTrackX, hpTrackY, fillW, hpTrackH, hpTrackH / 2);
+      ctx.fillStyle = hpColor;
+      ctx.fill();
+    }
+
+    // HP% crisp label inside track right-aligned
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `900 ${Math.max(10, Math.round(hpTrackH * 0.78))}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.fillText(`${hpClamped}%`, m.centerX, hpTrackY + hpTrackH / 2 + 0.5);
+    ctx.restore();
+  }
 }
+

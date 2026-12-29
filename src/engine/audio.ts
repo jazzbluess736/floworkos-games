@@ -1314,6 +1314,60 @@ export function pickRecordMimeType(isSupported: (mime: string) => boolean): stri
   return 'video/webm';
 }
 
+export interface RecordMimeSelection {
+  mimeType: string;
+  format: 'mp4' | 'webm';
+  fellBack: boolean;
+}
+
+/** Ordered MediaRecorder MIME candidates prioritizing genuine Canva-ready MP4 H.264/AAC first */
+export function getRecordMimeCandidates(preferredFormat: 'mp4' | 'webm'): string[] {
+  const mp4Candidates = [
+    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/mp4;codecs=avc1.4D401F,mp4a.40.2',
+    'video/mp4;codecs=avc1.640028,mp4a.40.2',
+    'video/mp4;codecs=avc1.42001E,mp4a.40.2',
+    'video/mp4;codecs=avc1,mp4a.40.2',
+    'video/mp4;codecs=avc1,opus',
+    'video/mp4;codecs=avc1',
+    'video/mp4;codecs=vp9,opus',
+    'video/mp4',
+  ];
+  const webmCandidates = [
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=vp8,opus',
+    'video/webm;codecs=vp9',
+    'video/webm',
+  ];
+  return preferredFormat === 'mp4' ? [...mp4Candidates, ...webmCandidates] : [...webmCandidates];
+}
+
+/**
+ * Picks the best supported MediaRecorder MIME type matching preferred format ('mp4' | 'webm').
+ * Never fakes an MP4 extension if the browser only supports WebM.
+ */
+export function pickRecordMimeTypeForFormat(
+  isSupported: (mime: string) => boolean,
+  preferredFormat: 'mp4' | 'webm',
+): RecordMimeSelection {
+  const candidates = getRecordMimeCandidates(preferredFormat);
+  for (const mime of candidates) {
+    if (isSupported(mime)) {
+      const actualFormat: 'mp4' | 'webm' = mime.startsWith('video/mp4') ? 'mp4' : 'webm';
+      return {
+        mimeType: mime,
+        format: actualFormat,
+        fellBack: preferredFormat === 'mp4' && actualFormat !== 'mp4',
+      };
+    }
+  }
+  return {
+    mimeType: 'video/webm',
+    format: 'webm',
+    fellBack: preferredFormat === 'mp4',
+  };
+}
+
 /**
  * Unified engine sound arbiter across Manual, Spelling (Mode Eja/Baca),
  * Auto-Track/Waypoints (RUN), and Rescue Story modes so autonomous vehicles

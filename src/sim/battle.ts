@@ -5,7 +5,23 @@ import type { SceneThemeEffect } from './studioPro.ts';
 export type BattleCameraPreset = 'wide' | 'top' | 'follow' | 'sniper';
 export type BattleDirectorAngle = 'wide' | 'follow' | 'sniper' | 'closeup';
 export type BattleDirectorPhase = 'focus' | 'discover';
-export type BattleMode = 'ffa' | 'team' | 'boss';
+export type BattleMode = 'ffa' | 'team' | 'boss' | 'chase';
+export type HeroSkinId = 'neon' | 'gold' | 'fire' | 'shadow' | 'cyber';
+
+export interface HeroSkinPreset {
+  id: HeroSkinId;
+  color: string;
+  auraColor: string;
+  trailColor: string;
+}
+
+export const HERO_SKIN_PRESETS: readonly HeroSkinPreset[] = [
+  { id: 'neon', color: '#22d3ee', auraColor: '#06b6d4', trailColor: '#67e8f9' },
+  { id: 'gold', color: '#facc15', auraColor: '#f59e0b', trailColor: '#fde047' },
+  { id: 'fire', color: '#f97316', auraColor: '#ef4444', trailColor: '#fb923c' },
+  { id: 'shadow', color: '#6366f1', auraColor: '#a855f7', trailColor: '#c084fc' },
+  { id: 'cyber', color: '#10b981', auraColor: '#34d399', trailColor: '#6ee7b7' },
+];
 
 export const BATTLE_FOCUS_MIN_SEC = 5;
 export const BATTLE_FOCUS_MAX_SEC = 12;
@@ -79,6 +95,17 @@ export interface BattleSettings {
   waveNumber?: number;
   killCamSlowMo?: boolean;
   spawnCoverProps?: boolean;
+  airDrops?: boolean;
+  airstrikeMode?: boolean;
+  ragdollKo?: boolean;
+  openingHook?: boolean;
+  heroSkin?: HeroSkinId;
+  heroUsername?: string;
+  showBattleHud?: boolean;
+  recordDurationSec?: number;
+  recordLoop?: boolean;
+  recordFormat?: 'mp4' | 'webm';
+  autoDownload?: boolean;
 }
 
 export const DEFAULT_BATTLE_SETTINGS: BattleSettings = {
@@ -102,6 +129,16 @@ export const DEFAULT_BATTLE_SETTINGS: BattleSettings = {
   waveNumber: 1,
   killCamSlowMo: true,
   spawnCoverProps: true,
+  airDrops: true,
+  airstrikeMode: true,
+  ragdollKo: true,
+  openingHook: true,
+  heroUsername: '',
+  showBattleHud: true,
+  recordDurationSec: 59,
+  recordLoop: false,
+  recordFormat: 'mp4',
+  autoDownload: true,
 };
 
 export interface BattleHudState {
@@ -125,6 +162,9 @@ export interface BattleHudState {
   battleMode?: BattleMode;
   waveNumber?: number;
   autoDirector?: boolean;
+  heroUsername?: string;
+  totalKills?: number;
+  showBattleHud?: boolean;
 }
 
 export type BattleMoveMode = 'chase' | 'roam_fire' | 'retreat_fire';
@@ -423,6 +463,14 @@ export function pickBattleTarget(
       if (cTeam === 'hero') return true;
       if (isVeh && settings.targetCars) return true;
       return false;
+    }
+
+    if (mode === 'chase') {
+      if (self.isMainHero) {
+        return isMonster || isGank || isRoblox;
+      }
+      if (!settings.mutualFire) return false;
+      return c.isMainHero;
     }
 
     if (mode === 'boss') {
@@ -946,12 +994,21 @@ export interface OneClickShortConfig {
   weatherEffect: SceneThemeEffect;
   heroWeaponId: WeaponArchetype;
   battleMode: BattleMode;
+  heroSkin: HeroSkinPreset;
 }
 
-/** One-click Shorts preset generator: non-repeating zone, mood lighting, weather, and hero weapon */
+/** Pick a hero skin & glowing aura preset avoiding repeating previous skin */
+export function pickHeroSkin(seed: number, excludeSkinId?: HeroSkinId | null): HeroSkinPreset {
+  const pool = excludeSkinId ? HERO_SKIN_PRESETS.filter((s) => s.id !== excludeSkinId) : HERO_SKIN_PRESETS;
+  const idx = Math.floor(seededUnit(seed + 41.9) * pool.length) % pool.length;
+  return pool[idx];
+}
+
+/** One-click Shorts preset generator: non-repeating zone, mood lighting, weather, skin, mode, and hero weapon */
 export function buildOneClickShortConfig(
   seed: number,
   excludeZoneId?: ConcreteBattleZoneId | null,
+  excludeSkinId?: HeroSkinId | null,
 ): OneClickShortConfig {
   const pick = (offset: number, len: number) => {
     const v = Math.abs(Math.sin((seed + offset) * 53.719) * 43758.5453) % 1;
@@ -960,13 +1017,192 @@ export function buildOneClickShortConfig(
   const zone = resolveBattleZone('random', excludeZoneId, seed);
   const tods: TimeOfDay[] = ['siang', 'sore', 'senja', 'malam'];
   const effects: SceneThemeEffect[] = ['none', 'storm', 'neon_party', 'rainbow_rain', 'snow'];
-  const modes: BattleMode[] = ['ffa', 'team', 'boss'];
+  const modes: BattleMode[] = ['ffa', 'team', 'boss', 'chase'];
   return {
     zone,
     timeOfDay: tods[pick(3.1, tods.length)],
     weatherEffect: effects[pick(7.9, effects.length)],
     heroWeaponId: HERO_SHORT_WEAPONS[pick(11.4, HERO_SHORT_WEAPONS.length)],
     battleMode: modes[pick(17.2, modes.length)],
+    heroSkin: pickHeroSkin(seed + 23.5, excludeSkinId),
   };
+}
+
+/** 4 distant corner-to-corner sprint checkpoints for Boss Chase mode */
+export function computeChaseWaypoints(arenaLimit: number, seed = 1): Array<{ x: number; z: number }> {
+  const lim = Math.max(40, arenaLimit * 0.78);
+  const corners = [
+    { x: -lim, z: -lim },
+    { x: lim, z: -lim },
+    { x: lim, z: lim },
+    { x: -lim, z: lim },
+  ];
+  const shift = Math.floor(seededUnit(seed + 5.7) * corners.length) % corners.length;
+  return [...corners.slice(shift), ...corners.slice(0, shift)];
+}
+
+/** Spawn point for a falling parachute Air Drop supply crate near the hero */
+export function computeAirDropSpawn(
+  heroPos: Vec3,
+  arenaLimit: number,
+  seed: number,
+): { x: number; startY: number; z: number; color: string } {
+  const safeLim = Math.max(24, arenaLimit - 12);
+  const ang = seededUnit(seed + 3.7) * Math.PI * 2;
+  const dist = 12 + seededUnit(seed + 9.2) * 16;
+  const x = Math.max(-safeLim, Math.min(safeLim, heroPos.x + Math.cos(ang) * dist));
+  const z = Math.max(-safeLim, Math.min(safeLim, heroPos.z + Math.sin(ang) * dist));
+  const colors = ['#38bdf8', '#facc15', '#34d399', '#f472b6'];
+  return {
+    x,
+    startY: heroPos.y + 34,
+    z,
+    color: colors[Math.floor(seededUnit(seed + 15.1) * colors.length) % colors.length],
+  };
+}
+
+/** Choose dramatic meteor/airstrike ground target rings near enemy clusters */
+export function computeAirstrikeTargets(
+  enemyPositions: readonly Vec3[],
+  heroPos: Vec3,
+  arenaLimit: number,
+  count = 3,
+  seed = 1,
+): Array<{ x: number; z: number; radius: number }> {
+  const safeLim = Math.max(24, arenaLimit - 10);
+  const out: Array<{ x: number; z: number; radius: number }> = [];
+  const farEnemies = enemyPositions.filter((e) => Math.hypot(e.x - heroPos.x, e.z - heroPos.z) >= 12);
+  for (let i = 0; i < count; i++) {
+    if (farEnemies.length > 0) {
+      const idx = Math.floor(seededUnit(seed + i * 7.3) * farEnemies.length) % farEnemies.length;
+      const e = farEnemies[idx];
+      const jx = (seededUnit(seed + i * 11.1) - 0.5) * 6;
+      const jz = (seededUnit(seed + i * 13.7) - 0.5) * 6;
+      out.push({
+        x: Math.max(-safeLim, Math.min(safeLim, e.x + jx)),
+        z: Math.max(-safeLim, Math.min(safeLim, e.z + jz)),
+        radius: 6.5,
+      });
+    } else {
+      const a = seededUnit(seed + i * 5.9) * Math.PI * 2;
+      const r = 18 + seededUnit(seed + i * 8.4) * 18;
+      out.push({
+        x: Math.max(-safeLim, Math.min(safeLim, heroPos.x + Math.cos(a) * r)),
+        z: Math.max(-safeLim, Math.min(safeLim, heroPos.z + Math.sin(a) * r)),
+        radius: 6.5,
+      });
+    }
+  }
+  return out;
+}
+
+/** One physics step for a flying/tumbling KO ragdoll body with bounce damping */
+export function stepRagdollBody(
+  pos: Vec3,
+  vel: Vec3,
+  rot: Vec3,
+  angVel: Vec3,
+  groundY: number,
+  dt: number,
+): { pos: Vec3; vel: Vec3; rot: Vec3 } {
+  const safeDt = Math.min(0.05, Math.max(0, dt));
+  const nextVel: Vec3 = {
+    x: vel.x * Math.max(0, 1 - safeDt * 0.65),
+    y: vel.y - 26 * safeDt,
+    z: vel.z * Math.max(0, 1 - safeDt * 0.65),
+  };
+  let ny = pos.y + nextVel.y * safeDt;
+  if (ny < groundY) {
+    ny = groundY;
+    if (nextVel.y < -2.2) {
+      nextVel.y = -nextVel.y * 0.36;
+      nextVel.x *= 0.68;
+      nextVel.z *= 0.68;
+    } else {
+      nextVel.y = 0;
+    }
+  }
+  return {
+    pos: {
+      x: pos.x + nextVel.x * safeDt,
+      y: ny,
+      z: pos.z + nextVel.z * safeDt,
+    },
+    vel: nextVel,
+    rot: {
+      x: rot.x + angVel.x * safeDt,
+      y: rot.y + angVel.y * safeDt,
+      z: rot.z + angVel.z * safeDt,
+    },
+  };
+}
+
+export interface BattleBatchShortItem {
+  index: number;
+  filename: string;
+  durationSec: number;
+  config: OneClickShortConfig;
+}
+
+/** Build sequential batch queue (default 5 clips) of varied non-repeating 9:16 battle Shorts */
+export function buildBattleBatchShortQueue(
+  count = 5,
+  seed = 1,
+  initialZoneId?: ConcreteBattleZoneId | null,
+  durationSec = 18,
+): BattleBatchShortItem[] {
+  const safeCount = Math.max(1, Math.min(10, Math.floor(count)));
+  const items: BattleBatchShortItem[] = [];
+  let prevZone: ConcreteBattleZoneId | null = initialZoneId ?? null;
+  let prevSkin: HeroSkinId | null = null;
+  for (let i = 0; i < safeCount; i++) {
+    const cfg = buildOneClickShortConfig(seed + i * 29.7, prevZone, prevSkin);
+    prevZone = cfg.zone.id;
+    prevSkin = cfg.heroSkin.id;
+    items.push({
+      index: i + 1,
+      filename: `short-battle-${i + 1}-${cfg.battleMode}-${cfg.zone.id}`,
+      durationSec: clampRecordDurationSec(durationSec),
+      config: cfg,
+    });
+  }
+  return items;
+}
+
+/** Sanitize customizable gamer username shown in the top battle HUD & recorded Shorts */
+export function sanitizeHeroUsername(raw: string | undefined | null): string {
+  const cleaned = String(raw ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  return cleaned.slice(0, 16);
+}
+
+/** Compute total kills across all enemy types for the top battle HUD */
+export function computeBattleTotalKills(
+  hud: Pick<BattleHudState, 'heroKos' | 'monsterKos' | 'gankKos' | 'carKos'>,
+): number {
+  return (
+    Math.max(0, hud.heroKos || 0) +
+    Math.max(0, hud.monsterKos || 0) +
+    Math.max(0, hud.gankKos || 0) +
+    Math.max(0, hud.carKos || 0)
+  );
+}
+
+/** Clamp custom Short recording duration between 5s and 180s (default 59s YT Shorts safe limit) */
+export function clampRecordDurationSec(raw: number | undefined | null): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 59;
+  return Math.max(5, Math.min(180, Math.round(n)));
+}
+
+/** Format remaining seconds as MM:SS for the discreet recording timer outside the 9:16 crop */
+export function formatCountdownSec(sec: number): string {
+  const s = Math.max(0, Math.ceil(Number.isFinite(sec) ? sec : 0));
+  const mm = Math.floor(s / 60);
+  const ss = s % 60;
+  return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
 }
 

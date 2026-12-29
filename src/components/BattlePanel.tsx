@@ -1,12 +1,16 @@
-import { Clapperboard, Crosshair, Map, Maximize2, Play, Plus, Shuffle, Square, Swords, User, MapPin, Zap } from 'lucide-react';
+import { Clapperboard, Crosshair, Film, Map, Maximize2, Play, Plus, Repeat, Shuffle, Square, Swords, User, MapPin, Zap } from 'lucide-react';
 import {
   BATTLE_ZONES,
+  clampRecordDurationSec,
+  computeBattleTotalKills,
+  sanitizeHeroUsername,
   type BattleCameraPreset,
   type BattleHudState,
   type BattleMode,
   type BattleSettings,
   type BattleZoneId,
 } from '../sim/battle.ts';
+import type { RecordResolution } from '../sim/types.ts';
 
 interface BattleControlsProps {
   isMainRoblox: boolean;
@@ -23,12 +27,18 @@ interface BattleControlsProps {
   onSpawnGank?: () => void;
   onShuffleZone?: (zoneOverride?: BattleZoneId) => void;
   onOneClickShort?: () => void;
+  onStartBatchShorts?: () => void;
+  onStopBatchShorts?: () => void;
+  batchStatus?: { running: boolean; index: number; total: number };
+  recordResolution?: RecordResolution;
+  onChangeRecordResolution?: (res: RecordResolution) => void;
 }
 
 const BATTLE_MODES: Array<{ id: BattleMode; label: string; title: string }> = [
   { id: 'ffa', label: 'FFA', title: 'Free-for-All: semua saling serang' },
   { id: 'team', label: 'Team', title: 'Team War: Hero + sekutu vs Monster & Gank' },
   { id: 'boss', label: 'Boss', title: '1 vs Boss: duel melawan Boss Monster Raksasa' },
+  { id: 'chase', label: 'Chase', title: 'Kejar-kejaran: Hero lari keliling map dikejar Boss & Gank Motor' },
 ];
 
 const CAMERA_PRESETS: Array<{ id: BattleCameraPreset; label: string; title: string }> = [
@@ -57,6 +67,11 @@ export function BattleControls({
   onSpawnGank,
   onShuffleZone,
   onOneClickShort,
+  onStartBatchShorts,
+  onStopBatchShorts,
+  batchStatus,
+  recordResolution = '1080p',
+  onChangeRecordResolution,
 }: BattleControlsProps) {
   const activeCam: BattleCameraPreset = battle.cameraPreset ?? 'wide';
   const activeMode: BattleMode = battle.battleMode ?? 'ffa';
@@ -128,21 +143,214 @@ export function BattleControls({
             )}
           </div>
 
-          {/* 1-Klik Rekam Short Preset Button */}
-          {onOneClickShort && (
-            <button
-              type="button"
-              onClick={onOneClickShort}
-              title="Acak zona, cuaca, waktu & senjata + 9:16 bersih + Auto-Kamera + Wave + Kill-Cam"
-              className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded bg-gradient-to-r from-amber-500 to-rose-500 hover:from-amber-400 hover:to-rose-400 text-slate-950 text-[10px] font-black uppercase tracking-wide cursor-pointer shadow-sm transition-all"
+          {/* Custom gamer username + top HUD toggle (saved in localStorage) */}
+          <div className="flex items-center gap-1">
+            <div className="relative flex-1 min-w-0">
+              <span className="absolute left-1.5 top-1/2 -translate-y-1/2 text-[9px] font-black text-sky-400 pointer-events-none">
+                @
+              </span>
+              <input
+                type="text"
+                maxLength={16}
+                aria-label="Username Hero"
+                placeholder="PLAYER"
+                value={battle.heroUsername ?? ''}
+                onChange={(e) => onUpdate({ heroUsername: e.target.value.slice(0, 16) })}
+                className="w-full pl-4 pr-1.5 py-1 rounded bg-slate-900/90 border border-sky-500/35 text-[9.5px] font-bold text-sky-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+              />
+            </div>
+            <label
+              className="shrink-0 flex items-center gap-1 px-1.5 py-1 rounded bg-slate-900/80 border border-slate-600/45 text-[8.5px] font-bold text-slate-200 cursor-pointer"
+              title="Tampilkan bar HP, KO & username di atas layar dan rekaman"
             >
-              <Zap className="w-3 h-3 fill-current" />
-              <span>1-Klik Short</span>
-            </button>
+              <input
+                type="checkbox"
+                checked={battle.showBattleHud !== false}
+                onChange={(e) => onUpdate({ showBattleHud: e.target.checked })}
+                className="accent-sky-400 w-2.5 h-2.5 cursor-pointer"
+              />
+              <span>HUD</span>
+            </label>
+          </div>
+
+          {/* Video resolution picker (1080p / 2K / 4K) for auto-record Short & Batch */}
+          {onChangeRecordResolution && (
+            <div className="grid grid-cols-3 gap-1">
+              {(['1080p', '2k', '4k'] as const).map((res) => (
+                <button
+                  key={res}
+                  type="button"
+                  onClick={() => onChangeRecordResolution(res)}
+                  aria-pressed={recordResolution === res}
+                  title={`Resolusi otomatis saat klik 1-Klik Short & Batch (${res.toUpperCase()})`}
+                  className={`py-0.5 rounded text-[9px] font-black uppercase tracking-wide border cursor-pointer transition-colors ${
+                    recordResolution === res
+                      ? 'bg-amber-400 text-slate-950 border-amber-300'
+                      : 'bg-slate-900/85 text-slate-300 border-slate-700/60 hover:bg-slate-800'
+                  }`}
+                >
+                  {res === '1080p' ? '1080p' : res.toUpperCase()}
+                </button>
+              ))}
+            </div>
           )}
 
-          {/* Mode Duel selector: FFA / Team War / 1 vs Boss */}
-          <div className="grid grid-cols-3 gap-1">
+          {/* Output format picker (MP4 ready for Canva / WebM) + Auto-Download toggle */}
+          <div className="flex items-center gap-1">
+            <div className="grid grid-cols-2 gap-0.5 flex-1">
+              {(['mp4', 'webm'] as const).map((fmt) => {
+                const activeFmt = battle.recordFormat ?? 'mp4';
+                return (
+                  <button
+                    key={fmt}
+                    type="button"
+                    onClick={() => onUpdate({ recordFormat: fmt })}
+                    aria-pressed={activeFmt === fmt}
+                    title={
+                      fmt === 'mp4'
+                        ? 'Format MP4 (siap langsung edit di Canva & CapCut)'
+                        : 'Format WebM (ukuran lebih ringan)'
+                    }
+                    className={`py-0.5 rounded text-[8.5px] font-black uppercase border cursor-pointer transition-colors ${
+                      activeFmt === fmt
+                        ? 'bg-sky-400 text-slate-950 border-sky-300'
+                        : 'bg-slate-900/85 text-slate-300 border-slate-700/60 hover:bg-slate-800'
+                    }`}
+                  >
+                    {fmt.toUpperCase()}
+                  </button>
+                );
+              })}
+            </div>
+            <label
+              className="shrink-0 flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-900/85 border border-emerald-500/40 text-[8.5px] font-bold text-emerald-200 cursor-pointer"
+              title="Otomatis langsung unduh file video begitu durasi selesai"
+            >
+              <input
+                type="checkbox"
+                checked={battle.autoDownload !== false}
+                onChange={(e) => onUpdate({ autoDownload: e.target.checked })}
+                className="accent-emerald-400 w-2.5 h-2.5 cursor-pointer"
+              />
+              <span>Auto Unduh</span>
+            </label>
+          </div>
+
+          {/* Custom Short Duration (YT Shorts max 59s) + Auto-Loop Continuous Recording */}
+          <div className="space-y-1">
+            <div className="flex items-center gap-1">
+              <div className="grid grid-cols-4 gap-0.5 flex-1">
+                {([15, 30, 45, 59] as const).map((sec) => {
+                  const curDur = clampRecordDurationSec(battle.recordDurationSec);
+                  return (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => onUpdate({ recordDurationSec: sec })}
+                      aria-pressed={curDur === sec}
+                      title={`Durasi tiap video Short: ${sec} detik`}
+                      className={`py-0.5 rounded text-[8.5px] font-black font-mono-num border cursor-pointer transition-colors ${
+                        curDur === sec
+                          ? 'bg-emerald-500 text-slate-950 border-emerald-300'
+                          : 'bg-slate-900/85 text-slate-300 border-slate-700/60 hover:bg-slate-800'
+                      }`}
+                    >
+                      {sec}s
+                    </button>
+                  );
+                })}
+              </div>
+              <input
+                type="number"
+                min={5}
+                max={180}
+                step={1}
+                aria-label="Durasi Rekam (detik)"
+                value={clampRecordDurationSec(battle.recordDurationSec)}
+                onChange={(e) => onUpdate({ recordDurationSec: clampRecordDurationSec(Number(e.target.value)) })}
+                className="w-11 px-1 py-0.5 rounded bg-slate-900/90 border border-emerald-500/40 text-[9px] font-mono-num font-bold text-emerald-200 text-center focus:outline-none focus:border-emerald-400"
+              />
+            </div>
+            <label
+              className={`flex items-center justify-between px-2 py-1 rounded border text-[9px] font-bold cursor-pointer transition-colors ${
+                battle.recordLoop
+                  ? 'bg-emerald-500/20 border-emerald-400/70 text-emerald-100'
+                  : 'bg-slate-900/80 border-slate-700/60 text-slate-300 hover:border-emerald-500/40'
+              }`}
+              title="Loop otomatis: setiap N detik simpan 1 video lalu langsung rekam video baru dengan zona, skin, mode & cuaca beda"
+            >
+              <span className="flex items-center gap-1">
+                <Repeat className="w-2.5 h-2.5" />
+                <span>
+                  Loop Tiap {clampRecordDurationSec(battle.recordDurationSec)} dtk
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                checked={Boolean(battle.recordLoop)}
+                onChange={(e) => onUpdate({ recordLoop: e.target.checked })}
+                className="accent-emerald-400 w-3 h-3 cursor-pointer"
+              />
+            </label>
+          </div>
+
+          {/* 1-Klik Short (AUTO-RECORD!) & Batch 5x Short Preset Buttons */}
+          {(onOneClickShort || onStartBatchShorts) && (
+            <div className="grid grid-cols-2 gap-1">
+              {onOneClickShort && (
+                <button
+                  type="button"
+                  onClick={onOneClickShort}
+                  title={
+                    battle.recordLoop
+                      ? `Mulai LOOP rekam otomatis 9:16 (${recordResolution.toUpperCase()}) tiap ${clampRecordDurationSec(battle.recordDurationSec)} detik`
+                      : `Mulai tempur 9:16 + OTOMATIS rekam ${clampRecordDurationSec(battle.recordDurationSec)} dtk (${recordResolution.toUpperCase()})`
+                  }
+                  className="flex items-center justify-center gap-1 py-1.5 rounded bg-gradient-to-r from-amber-500 to-rose-500 hover:from-amber-400 hover:to-rose-400 text-slate-950 text-[9.5px] font-black uppercase tracking-wide cursor-pointer shadow-sm transition-all"
+                >
+                  {battle.recordLoop ? (
+                    <Repeat className="w-3 h-3 shrink-0" />
+                  ) : (
+                    <Zap className="w-3 h-3 fill-current shrink-0" />
+                  )}
+                  <span>
+                    {battle.recordLoop
+                      ? `Loop ${clampRecordDurationSec(battle.recordDurationSec)}s`
+                      : `Rec ${clampRecordDurationSec(battle.recordDurationSec)}s`}
+                  </span>
+                </button>
+              )}
+              {(onStartBatchShorts || onStopBatchShorts) && (
+                <button
+                  type="button"
+                  onClick={batchStatus?.running ? onStopBatchShorts : onStartBatchShorts}
+                  title={`Rekam otomatis 5 video 9:16 (${clampRecordDurationSec(battle.recordDurationSec)} dtk/klip, ${recordResolution.toUpperCase()}) beda zona, skin, mode & cuaca`}
+                  className={`flex items-center justify-center gap-1 py-1.5 rounded text-[9.5px] font-black uppercase tracking-wide cursor-pointer shadow-sm transition-all ${
+                    batchStatus?.running
+                      ? 'bg-red-600 hover:bg-red-500 text-white animate-pulse'
+                      : 'bg-gradient-to-r from-violet-500 to-fuchsia-500 hover:from-violet-400 hover:to-fuchsia-400 text-white'
+                  }`}
+                >
+                  {batchStatus?.running ? (
+                    <>
+                      <Square className="w-2.5 h-2.5 fill-current shrink-0" />
+                      <span>
+                        Stop ({batchStatus.index}/{batchStatus.total})
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Film className="w-3 h-3 shrink-0" />
+                      <span>Batch 5× Short</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Mode Duel selector: FFA / Team War / Boss / Chase */}
+          <div className="grid grid-cols-4 gap-1">
             {BATTLE_MODES.map((m) => (
               <button
                 key={m.id}
@@ -209,6 +417,58 @@ export function BattleControls({
                 className="accent-orange-400 w-2.5 h-2.5 cursor-pointer"
               />
               <span>Tong</span>
+            </label>
+          </div>
+
+          {/* Shorts v3 spectacle toggles: Air Drop, Meteor, Ragdoll KO, Opening Hook */}
+          <div className="grid grid-cols-4 gap-1">
+            <label
+              className="flex items-center justify-center gap-0.5 py-1 px-0.5 rounded bg-slate-900/80 border border-sky-500/35 text-[8.5px] font-bold text-sky-200 cursor-pointer"
+              title="Air Drop parasut jatuh dari langit (heal + upgrade senjata)"
+            >
+              <input
+                type="checkbox"
+                checked={battle.airDrops !== false}
+                onChange={(e) => onUpdate({ airDrops: e.target.checked })}
+                className="accent-sky-400 w-2.5 h-2.5 cursor-pointer"
+              />
+              <span>Drop</span>
+            </label>
+            <label
+              className="flex items-center justify-center gap-0.5 py-1 px-0.5 rounded bg-slate-900/80 border border-red-500/35 text-[8.5px] font-bold text-red-200 cursor-pointer"
+              title="Hujan meteor / airstrike acak dengan lingkaran peringatan merah"
+            >
+              <input
+                type="checkbox"
+                checked={battle.airstrikeMode !== false}
+                onChange={(e) => onUpdate({ airstrikeMode: e.target.checked })}
+                className="accent-red-400 w-2.5 h-2.5 cursor-pointer"
+              />
+              <span>Meteor</span>
+            </label>
+            <label
+              className="flex items-center justify-center gap-0.5 py-1 px-0.5 rounded bg-slate-900/80 border border-amber-500/35 text-[8.5px] font-bold text-amber-200 cursor-pointer"
+              title="Efek mental / ragdoll melayang berputar saat musuh KO"
+            >
+              <input
+                type="checkbox"
+                checked={battle.ragdollKo !== false}
+                onChange={(e) => onUpdate({ ragdollKo: e.target.checked })}
+                className="accent-amber-400 w-2.5 h-2.5 cursor-pointer"
+              />
+              <span>Mental</span>
+            </label>
+            <label
+              className="flex items-center justify-center gap-0.5 py-1 px-0.5 rounded bg-slate-900/80 border border-fuchsia-500/35 text-[8.5px] font-bold text-fuchsia-200 cursor-pointer"
+              title="Hook ledakan otomatis di detik ke-0 saat perang mulai"
+            >
+              <input
+                type="checkbox"
+                checked={battle.openingHook !== false}
+                onChange={(e) => onUpdate({ openingHook: e.target.checked })}
+                className="accent-fuchsia-400 w-2.5 h-2.5 cursor-pointer"
+              />
+              <span>Hook</span>
             </label>
           </div>
 
@@ -550,4 +810,69 @@ export function HitMarkerOverlay({ hit }: { hit: { kind: 'hit' | 'kill'; seq: nu
     </div>
   );
 }
+
+/**
+ * Compact top Battle HUD (custom username, HP bar, KO kills, enemies left, wave/mode).
+ * Styled to match the recorded canvas overlay pixel-for-pixel with zero Indonesian text.
+ */
+export function BattleTopHud({
+  state,
+  recordAspect,
+  isRecording,
+}: {
+  state: BattleHudState;
+  recordAspect: '16:9' | '9:16';
+  isRecording: boolean;
+}) {
+  if (!state.active || state.showBattleHud === false) return null;
+  const hp = Math.max(0, Math.min(100, Math.round(state.heroHpPct)));
+  const hpBarClass =
+    hp > 55 ? 'bg-emerald-500' : hp > 25 ? 'bg-amber-400' : 'bg-rose-500';
+  const totalKills = state.totalKills ?? computeBattleTotalKills(state);
+  const enemiesLeft =
+    Math.max(0, state.rivalAliveCount) +
+    Math.max(0, state.monsterAliveCount) +
+    Math.max(0, state.gankAliveCount);
+  const cleanUser = sanitizeHeroUsername(state.heroUsername);
+  const displayUser = (cleanUser || 'PLAYER').toUpperCase();
+  const modeTag =
+    state.battleMode === 'chase'
+      ? 'CHASE'
+      : state.battleMode === 'boss'
+        ? 'BOSS'
+        : `W${Math.max(1, state.waveNumber ?? 1)}`;
+  const topClass = isRecording ? 'top-4' : recordAspect === '9:16' ? 'top-[58px]' : 'top-[56px]';
+
+  return (
+    <div
+      className={`fixed left-1/2 -translate-x-1/2 z-30 pointer-events-none px-3 py-1.5 rounded-xl bg-[#090e18]/85 border backdrop-blur-sm shadow-xl ${topClass} ${
+        recordAspect === '9:16' ? 'w-[min(86vw,340px)]' : 'w-[min(92vw,390px)]'
+      } ${hp <= 25 ? 'border-rose-500/85' : 'border-slate-400/35'}`}
+      aria-label="Battle Status HUD"
+    >
+      <div className="flex items-center justify-between gap-2 text-[10px] font-black tracking-wide leading-none mb-1.5">
+        <span className="text-sky-300 truncate max-w-[46%]">@{displayUser}</span>
+        <span className="flex items-center gap-1.5 text-amber-200 font-mono-num shrink-0">
+          <span>KO {totalKills}</span>
+          <span className="text-slate-500">•</span>
+          <span>{enemiesLeft} LEFT</span>
+          <span className="text-slate-500">•</span>
+          <span className="px-1 py-0.5 rounded bg-slate-800/90 text-[9px] text-rose-200 border border-slate-600/50">
+            {modeTag}
+          </span>
+        </span>
+      </div>
+      <div className="relative h-2.5 w-full rounded-full bg-slate-800/95 overflow-hidden border border-slate-700/60">
+        <div
+          className={`h-full rounded-full transition-all duration-150 ${hpBarClass}`}
+          style={{ width: `${hp}%` }}
+        />
+        <span className="absolute inset-0 flex items-center justify-center text-[8px] font-black font-mono-num text-white drop-shadow">
+          {hp}%
+        </span>
+      </div>
+    </div>
+  );
+}
+
 

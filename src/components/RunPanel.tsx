@@ -13,7 +13,7 @@ import {
   Eye,
   Crosshair,
 } from 'lucide-react';
-import type { QuizState, RunSettings, SpellingSettings, WordPlaylist } from '../sim/types.ts';
+import type { QuizState, RecordResolution, RunSettings, SpellingSettings, WordPlaylist } from '../sim/types.ts';
 import type { BattleSettings, BattleZoneId } from '../sim/battle.ts';
 import { getAllWeaponChoices, getWeaponForAsset } from '../sim/weapons.ts';
 import { SpellingControls } from './SpellingPanel.tsx';
@@ -57,6 +57,11 @@ interface RunPanelProps {
   onSpawnGank?: () => void;
   onShuffleZone?: (zoneOverride?: BattleZoneId) => void;
   onOneClickShort?: () => void;
+  onStartBatchBattleShorts?: () => void;
+  onStopBatchBattleShorts?: () => void;
+  battleBatchStatus?: { running: boolean; index: number; total: number };
+  recordResolution?: RecordResolution;
+  onChangeRecordResolution?: (res: RecordResolution) => void;
 }
 
 export function RunPanel({
@@ -97,6 +102,11 @@ export function RunPanel({
   onSpawnGank,
   onShuffleZone,
   onOneClickShort,
+  onStartBatchBattleShorts,
+  onStopBatchBattleShorts,
+  battleBatchStatus,
+  recordResolution,
+  onChangeRecordResolution,
 }: RunPanelProps) {
   const [collapsed, setCollapsed] = useState(false);
   const dragRef = useRef<{ ox: number; oy: number } | null>(null);
@@ -220,6 +230,11 @@ export function RunPanel({
               onSpawnGank={onSpawnGank}
               onShuffleZone={onShuffleZone}
               onOneClickShort={onOneClickShort}
+              onStartBatchShorts={onStartBatchBattleShorts}
+              onStopBatchShorts={onStopBatchBattleShorts}
+              batchStatus={battleBatchStatus}
+              recordResolution={recordResolution}
+              onChangeRecordResolution={onChangeRecordResolution}
             />
           )}
 

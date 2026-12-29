@@ -326,6 +326,7 @@ export interface HudTelemetry {
 }
 
 export type RecordResolution = '1080p' | '2k' | '4k';
+export type RecordFormat = 'mp4' | 'webm';
 
 export interface VideoClip {
   id: string;
@@ -333,6 +334,8 @@ export interface VideoClip {
   url: string;
   aspect: '16:9' | '9:16';
   resolution?: RecordResolution;
+  format?: RecordFormat;
+  mimeType?: string;
   width?: number;
   height?: number;
   durationSec: number;

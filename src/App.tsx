@@ -137,26 +137,39 @@ import {
   WordBuilderHUD,
   type SpellingHudState,
 } from './components/SpellingPanel.tsx';
-import { BattleMiniControls, HitMarkerOverlay, SniperScopeOverlay } from './components/BattlePanel.tsx';
+import {
+  BattleMiniControls,
+  BattleTopHud,
+  HitMarkerOverlay,
+  SniperScopeOverlay,
+} from './components/BattlePanel.tsx';
 import {
   ALLY_ROBLOX_COLORS,
   BATTLE_BOSS_SCALE,
   DEFAULT_BATTLE_SETTINGS,
   GANK_MOTOR_COLORS,
+  HERO_SHORT_WEAPONS,
+  HERO_SKIN_PRESETS,
   MONSTER_COLORS,
   RIVAL_ROBLOX_COLORS,
+  buildBattleBatchShortQueue,
   buildOneClickShortConfig,
+  clampRecordDurationSec,
   computeArenaCoverLayout,
   computeBattleArenaLimit,
   computeBattleSpawnPositions,
   computeBattleZoneAnchor,
   computeWaveConfig,
+  formatCountdownSec,
   isRobloxCharacter,
+  pickHeroSkin,
   resolveBattleZone,
+  type BattleBatchShortItem,
   type BattleHudState,
   type BattleSettings,
   type BattleZoneId,
   type ConcreteBattleZoneId,
+  type HeroSkinId,
 } from './sim/battle.ts';
 import { ProStudioModal } from './components/ProStudioModal.tsx';
 import {
@@ -489,11 +502,86 @@ export default function App() {
     wordIndex: 0,
   });
   const [spellingHud, setSpellingHud] = useState<SpellingHudState | null>(null);
-  const [battleSettings, setBattleSettings] = useState<BattleSettings>(DEFAULT_BATTLE_SETTINGS);
+  const [battleSettings, setBattleSettings] = useState<BattleSettings>(() => {
+    try {
+      const savedName = window.localStorage.getItem('flow_battle_username_v1') ?? '';
+      const savedDur = window.localStorage.getItem('flow_battle_rec_dur_v1');
+      const savedLoop = window.localStorage.getItem('flow_battle_rec_loop_v1') === '1';
+      const savedFmtRaw = window.localStorage.getItem('flow_battle_rec_fmt_v1');
+      const savedFmt = savedFmtRaw === 'webm' ? 'webm' : 'mp4';
+      const savedAutoDl = window.localStorage.getItem('flow_battle_auto_dl_v1');
+      return {
+        ...DEFAULT_BATTLE_SETTINGS,
+        heroUsername: savedName.slice(0, 16),
+        recordDurationSec: savedDur ? clampRecordDurationSec(Number(savedDur)) : 59,
+        recordLoop: savedLoop,
+        recordFormat: savedFmt,
+        autoDownload: savedAutoDl === null ? true : savedAutoDl === '1',
+      };
+    } catch {
+      return DEFAULT_BATTLE_SETTINGS;
+    }
+  });
   const lastBattleZoneRef = useRef<ConcreteBattleZoneId | null>(null);
+  const lastHeroSkinRef = useRef<HeroSkinId | null>(null);
+  const battleAutoRecTimerRef = useRef<number | null>(null);
+  const battleRecTickRef = useRef<number | null>(null);
+  const battleLoopActiveRef = useRef(false);
+  const battleClipSeqRef = useRef(0);
+  const battleRecEndAtRef = useRef(0);
+  const [autoRecStatus, setAutoRecStatus] = useState<{
+    active: boolean;
+    remainingSec: number;
+    clipNum: number;
+    looping: boolean;
+  }>({ active: false, remainingSec: 0, clipNum: 0, looping: false });
+  const battleBatchTimerRef = useRef<number | null>(null);
+  const battleBatchQueueRef = useRef<BattleBatchShortItem[]>([]);
+  const [battleBatchStatus, setBattleBatchStatus] = useState({ running: false, index: 0, total: 0 });
+  const launchBattleSessionRef = useRef<
+    ((overrideCfg?: {
+      zoneId?: BattleZoneId;
+      battleMode?: BattleSettings['battleMode'];
+      waveMode?: boolean;
+      waveNumber?: number;
+      autoDirector?: boolean;
+      killCamSlowMo?: boolean;
+      spawnCoverProps?: boolean;
+      heroWeaponId?: string;
+      heroSkin?: HeroSkinId;
+      recordAspect?: '16:9' | '9:16';
+      timeOfDay?: TimeOfDay;
+      weatherEffect?: SceneThemeEffect;
+    }) => void) | null
+  >(null);
   battleActiveRef.current = battleSettings.active;
 
   const isRecordingRef = useRef(false);
+
+  const battleAutoDownloadRef = useRef(battleSettings.autoDownload !== false);
+  battleAutoDownloadRef.current = battleSettings.autoDownload !== false;
+  const battleRecordFormatRef = useRef<'mp4' | 'webm'>(
+    battleSettings.recordFormat === 'webm' ? 'webm' : 'mp4',
+  );
+  battleRecordFormatRef.current = battleSettings.recordFormat === 'webm' ? 'webm' : 'mp4';
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('flow_battle_username_v1', (battleSettings.heroUsername ?? '').slice(0, 16));
+      window.localStorage.setItem('flow_battle_rec_dur_v1', String(clampRecordDurationSec(battleSettings.recordDurationSec)));
+      window.localStorage.setItem('flow_battle_rec_loop_v1', battleSettings.recordLoop ? '1' : '0');
+      window.localStorage.setItem('flow_battle_rec_fmt_v1', battleSettings.recordFormat === 'webm' ? 'webm' : 'mp4');
+      window.localStorage.setItem('flow_battle_auto_dl_v1', battleSettings.autoDownload !== false ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }, [
+    battleSettings.heroUsername,
+    battleSettings.recordDurationSec,
+    battleSettings.recordLoop,
+    battleSettings.recordFormat,
+    battleSettings.autoDownload,
+  ]);
 
   useEffect(() => {
     audioEngine.setTtsSuppressed(battleSettings.active);
@@ -654,7 +742,7 @@ export default function App() {
       }));
       setMode('play');
       setRunSettings((r) => ({ ...r, active: true, paused: false }));
-      viewportRef.current?.startVideoRecording('9:16', '1080p', item.filename);
+      viewportRef.current?.startVideoRecording('9:16', '1080p', item.filename, battleRecordFormatRef.current);
       batchTimerRef.current = window.setTimeout(() => {
         viewportRef.current?.stopVideoRecording();
         batchTimerRef.current = window.setTimeout(() => {
@@ -1917,6 +2005,7 @@ export default function App() {
       killCamSlowMo?: boolean;
       spawnCoverProps?: boolean;
       heroWeaponId?: string;
+      heroSkin?: HeroSkinId;
       recordAspect?: '16:9' | '9:16';
       timeOfDay?: TimeOfDay;
       weatherEffect?: SceneThemeEffect;
@@ -1964,10 +2053,14 @@ export default function App() {
       const existingMonsters = keptObjects.filter((o) => o.assetId === 'monster_titan' && o.visible);
       const existingGanks = keptObjects.filter((o) => o.assetId === 'gank_motor' && o.visible);
 
-      const waveCfg = effWaveMode ? computeWaveConfig(effWaveNum) : null;
+      const effSkinId = overrideCfg?.heroSkin ?? battleSettings.heroSkin ?? pickHeroSkin(zoneSeed, lastHeroSkinRef.current).id;
+      const chosenSkin = HERO_SKIN_PRESETS.find((s) => s.id === effSkinId) ?? HERO_SKIN_PRESETS[0];
+      lastHeroSkinRef.current = chosenSkin.id;
+
+      const waveCfg = effWaveMode && effMode !== 'chase' ? computeWaveConfig(effWaveNum) : null;
       const desiredRivals = waveCfg
         ? waveCfg.rivals
-        : effMode === 'boss'
+        : effMode === 'boss' || effMode === 'chase'
           ? 0
           : effMode === 'team'
             ? 2
@@ -1976,7 +2069,7 @@ export default function App() {
               : 0;
       const desiredMonsters = waveCfg
         ? waveCfg.monsters
-        : effMode === 'boss'
+        : effMode === 'boss' || effMode === 'chase'
           ? 0
           : battleSettings.targetMonsters
             ? battleSettings.monsterCount
@@ -1985,15 +2078,18 @@ export default function App() {
         ? waveCfg.ganks
         : effMode === 'boss'
           ? 1
-          : battleSettings.targetGanks
-            ? battleSettings.gankCount
-            : 0;
-      const spawnBossNow = Boolean(effMode === 'boss' || waveCfg?.spawnBoss);
+          : effMode === 'chase'
+            ? 3
+            : battleSettings.targetGanks
+              ? battleSettings.gankCount
+              : 0;
+      const spawnBossNow = Boolean(effMode === 'boss' || effMode === 'chase' || waveCfg?.spawnBoss);
 
       const updatesById = new Map<string, Partial<SceneObject>>();
       updatesById.set(hero.id, {
         position: heroNextPos,
         battleTeam: 'hero',
+        color: chosenSkin.color,
         ...(overrideCfg?.heroWeaponId ? { weaponOverride: overrideCfg.heroWeaponId } : {}),
       });
 
@@ -2178,6 +2274,11 @@ export default function App() {
         autoDirector: overrideCfg?.autoDirector ?? b.autoDirector,
         killCamSlowMo: overrideCfg?.killCamSlowMo ?? b.killCamSlowMo,
         spawnCoverProps: effSpawnCover,
+        airDrops: b.airDrops !== false,
+        airstrikeMode: b.airstrikeMode !== false,
+        ragdollKo: b.ragdollKo !== false,
+        openingHook: b.openingHook !== false,
+        heroSkin: chosenSkin.id,
         sniperMode: overrideCfg?.heroWeaponId ? overrideCfg.heroWeaponId === 'sniper_rail' : b.sniperMode,
         cameraPreset: overrideCfg?.heroWeaponId === 'sniper_rail' ? 'sniper' : b.cameraPreset,
         activeZoneId: chosenZone.id,
@@ -2189,27 +2290,222 @@ export default function App() {
     },
     [audioEngine, objects, battleSettings, terrain, buildArenaCoverObjects, showToast],
   );
+  launchBattleSessionRef.current = launchBattleSession;
 
   const handleStartBattle = useCallback(() => {
     launchBattleSession();
   }, [launchBattleSession]);
 
+  const clearBattleAutoRecTimers = useCallback(() => {
+    if (battleAutoRecTimerRef.current !== null) {
+      window.clearTimeout(battleAutoRecTimerRef.current);
+      battleAutoRecTimerRef.current = null;
+    }
+    if (battleRecTickRef.current !== null) {
+      window.clearInterval(battleRecTickRef.current);
+      battleRecTickRef.current = null;
+    }
+    battleLoopActiveRef.current = false;
+    setAutoRecStatus({ active: false, remainingSec: 0, clipNum: 0, looping: false });
+  }, []);
+
+  const launchTimedBattleShort = useCallback(
+    (looping: boolean, durationSec: number, res: RecordResolution) => {
+      const safeDur = clampRecordDurationSec(durationSec);
+      const nextClipNum = battleClipSeqRef.current + 1;
+      battleClipSeqRef.current = nextClipNum;
+      battleLoopActiveRef.current = looping;
+      if (battleAutoRecTimerRef.current !== null) {
+        window.clearTimeout(battleAutoRecTimerRef.current);
+        battleAutoRecTimerRef.current = null;
+      }
+      if (battleRecTickRef.current !== null) {
+        window.clearInterval(battleRecTickRef.current);
+        battleRecTickRef.current = null;
+      }
+
+      const preset = buildOneClickShortConfig(
+        Date.now() * 0.001 + Math.random() * 100,
+        lastBattleZoneRef.current,
+        lastHeroSkinRef.current,
+      );
+      const clipName = `short-${nextClipNum}-${preset.battleMode}-${preset.zone.id}-${safeDur}s-${res}`;
+      launchBattleSessionRef.current?.({
+        zoneId: preset.zone.id,
+        battleMode: preset.battleMode,
+        waveMode: preset.battleMode !== 'chase',
+        waveNumber: 1,
+        autoDirector: true,
+        killCamSlowMo: true,
+        spawnCoverProps: true,
+        heroWeaponId: preset.heroWeaponId,
+        heroSkin: preset.heroSkin.id,
+        recordAspect: '9:16',
+        timeOfDay: preset.timeOfDay,
+        weatherEffect: preset.weatherEffect,
+      });
+
+      // Start recording right after the camera switches to the hero so the Opening Hook blast is captured!
+      battleAutoRecTimerRef.current = window.setTimeout(() => {
+        battleAutoRecTimerRef.current = null;
+        const ok =
+          viewportRef.current?.startVideoRecording(
+            '9:16',
+            res,
+            clipName,
+            battleRecordFormatRef.current,
+          ) ?? false;
+        if (!ok) {
+          clearBattleAutoRecTimers();
+          return;
+        }
+        setIsRecordingVideo(true);
+        isRecordingRef.current = true;
+        setToastMsg(null);
+        battleRecEndAtRef.current = Date.now() + safeDur * 1000;
+        setAutoRecStatus({ active: true, remainingSec: safeDur, clipNum: nextClipNum, looping });
+
+        battleRecTickRef.current = window.setInterval(() => {
+          const left = Math.max(0, Math.ceil((battleRecEndAtRef.current - Date.now()) / 1000));
+          setAutoRecStatus((prev) => ({ ...prev, remainingSec: left }));
+        }, 250);
+
+        battleAutoRecTimerRef.current = window.setTimeout(() => {
+          if (battleRecTickRef.current !== null) {
+            window.clearInterval(battleRecTickRef.current);
+            battleRecTickRef.current = null;
+          }
+          viewportRef.current?.stopVideoRecording();
+          setIsRecordingVideo(false);
+          isRecordingRef.current = false;
+
+          if (battleLoopActiveRef.current) {
+            battleAutoRecTimerRef.current = window.setTimeout(() => {
+              if (battleLoopActiveRef.current) {
+                launchTimedBattleShort(true, safeDur, res);
+              }
+            }, 750);
+          } else {
+            setAutoRecStatus({ active: false, remainingSec: 0, clipNum: 0, looping: false });
+            showToastRef.current(`Rekaman ${safeDur} dtk selesai! Cek daftar klip video untuk unduh.`);
+          }
+        }, safeDur * 1000);
+      }, 240);
+    },
+    [clearBattleAutoRecTimers],
+  );
+
   const handleOneClickShort = useCallback(() => {
-    const preset = buildOneClickShortConfig(Date.now() * 0.001 + Math.random() * 100, lastBattleZoneRef.current);
-    launchBattleSession({
-      zoneId: preset.zone.id,
-      battleMode: preset.battleMode,
-      waveMode: true,
-      waveNumber: 1,
-      autoDirector: true,
-      killCamSlowMo: true,
-      spawnCoverProps: true,
-      heroWeaponId: preset.heroWeaponId,
-      recordAspect: '9:16',
-      timeOfDay: preset.timeOfDay,
-      weatherEffect: preset.weatherEffect,
-    });
-  }, [launchBattleSession]);
+    audioEngine.unlock();
+    clearBattleAutoRecTimers();
+    battleClipSeqRef.current = 0;
+    const dur = clampRecordDurationSec(battleSettings.recordDurationSec);
+    launchTimedBattleShort(Boolean(battleSettings.recordLoop), dur, recordResolution);
+  }, [audioEngine, battleSettings.recordDurationSec, battleSettings.recordLoop, clearBattleAutoRecTimers, launchTimedBattleShort, recordResolution]);
+
+  const handleAirDropPickup = useCallback(() => {
+    setObjects((prev) =>
+      prev.map((o) => {
+        if (!o.isMainVehicle || o.assetId !== 'roblox_avatar') return o;
+        const pool = HERO_SHORT_WEAPONS.filter((w) => w !== o.weaponOverride);
+        const nextWeapon = pool[Math.floor(Math.random() * pool.length)] ?? HERO_SHORT_WEAPONS[0];
+        return { ...o, weaponOverride: nextWeapon };
+      }),
+    );
+  }, []);
+
+  const handleStopBatchBattleShorts = useCallback(() => {
+    if (battleBatchTimerRef.current !== null) {
+      window.clearTimeout(battleBatchTimerRef.current);
+      battleBatchTimerRef.current = null;
+    }
+    clearBattleAutoRecTimers();
+    battleBatchQueueRef.current = [];
+    viewportRef.current?.stopVideoRecording();
+    setIsRecordingVideo(false);
+    isRecordingRef.current = false;
+    setBattleBatchStatus({ running: false, index: 0, total: 0 });
+  }, [clearBattleAutoRecTimers]);
+
+  const runNextBattleBatchItem = useCallback(
+    (items: BattleBatchShortItem[], idx: number) => {
+      if (idx >= items.length) {
+        handleStopBatchBattleShorts();
+        showToastRef.current('Batch 5× Short selesai! Buka daftar klip video untuk unduh.');
+        return;
+      }
+      const item = items[idx];
+      const cfg = item.config;
+      const dur = clampRecordDurationSec(item.durationSec);
+      setBattleBatchStatus({ running: true, index: idx + 1, total: items.length });
+      launchBattleSessionRef.current?.({
+        zoneId: cfg.zone.id,
+        battleMode: cfg.battleMode,
+        waveMode: cfg.battleMode !== 'chase',
+        waveNumber: 1,
+        autoDirector: true,
+        killCamSlowMo: true,
+        spawnCoverProps: true,
+        heroWeaponId: cfg.heroWeaponId,
+        heroSkin: cfg.heroSkin.id,
+        recordAspect: '9:16',
+        timeOfDay: cfg.timeOfDay,
+        weatherEffect: cfg.weatherEffect,
+      });
+      battleBatchTimerRef.current = window.setTimeout(() => {
+        const ok =
+          viewportRef.current?.startVideoRecording(
+            '9:16',
+            recordResolution,
+            `${item.filename}-${dur}s-${recordResolution}`,
+            battleRecordFormatRef.current,
+          ) ?? false;
+        if (ok) {
+          setIsRecordingVideo(true);
+          isRecordingRef.current = true;
+          battleRecEndAtRef.current = Date.now() + dur * 1000;
+          setAutoRecStatus({ active: true, remainingSec: dur, clipNum: idx + 1, looping: true });
+          if (battleRecTickRef.current !== null) window.clearInterval(battleRecTickRef.current);
+          battleRecTickRef.current = window.setInterval(() => {
+            const left = Math.max(0, Math.ceil((battleRecEndAtRef.current - Date.now()) / 1000));
+            setAutoRecStatus((prev) => ({ ...prev, remainingSec: left }));
+          }, 250);
+        }
+        battleBatchTimerRef.current = window.setTimeout(() => {
+          if (battleRecTickRef.current !== null) {
+            window.clearInterval(battleRecTickRef.current);
+            battleRecTickRef.current = null;
+          }
+          viewportRef.current?.stopVideoRecording();
+          setIsRecordingVideo(false);
+          isRecordingRef.current = false;
+          battleBatchTimerRef.current = window.setTimeout(() => {
+            runNextBattleBatchItem(items, idx + 1);
+          }, 700);
+        }, dur * 1000);
+      }, 280);
+    },
+    [handleStopBatchBattleShorts, recordResolution],
+  );
+
+  const handleStartBatchBattleShorts = useCallback(() => {
+    const hero = objects.find((o) => o.isMainVehicle && o.assetId === 'roblox_avatar');
+    if (!hero) {
+      showToast('Pilih Karakter Roblox sebagai Utama terlebih dahulu.');
+      return;
+    }
+    audioEngine.unlock();
+    handleStopBatchBattleShorts();
+    const dur = clampRecordDurationSec(battleSettings.recordDurationSec);
+    const items = buildBattleBatchShortQueue(
+      5,
+      Date.now() * 0.001 + Math.random() * 100,
+      lastBattleZoneRef.current,
+      dur,
+    );
+    battleBatchQueueRef.current = items;
+    runNextBattleBatchItem(items, 0);
+  }, [objects, audioEngine, battleSettings.recordDurationSec, handleStopBatchBattleShorts, runNextBattleBatchItem, showToast]);
 
   const handleWaveCleared = useCallback(
     (finishedWave: number) => {
@@ -2324,11 +2620,19 @@ export default function App() {
   );
 
   const handleStopBattle = useCallback(() => {
+    clearBattleAutoRecTimers();
+    if (battleBatchTimerRef.current !== null) {
+      handleStopBatchBattleShorts();
+    } else if (isRecordingRef.current) {
+      viewportRef.current?.stopVideoRecording();
+      setIsRecordingVideo(false);
+      isRecordingRef.current = false;
+    }
     setBattleSettings((b) => ({ ...b, active: false }));
     setBattleHud(null);
     setHeroHitMarker(null);
     setObjects((prev) => prev.filter((o) => !o.isBattleProp && !o.isBoss));
-  }, []);
+  }, [clearBattleAutoRecTimers, handleStopBatchBattleShorts]);
 
   const handleChangeWeaponForObject = useCallback(
     (objectId: string, weaponId: string) => {
@@ -2473,19 +2777,30 @@ export default function App() {
 
   const handleToggleRecordVideo = useCallback(() => {
     if (isRecordingVideo) {
+      clearBattleAutoRecTimers();
+      if (battleBatchTimerRef.current !== null) {
+        handleStopBatchBattleShorts();
+        return;
+      }
       viewportRef.current?.stopVideoRecording();
       setIsRecordingVideo(false);
       isRecordingRef.current = false;
     } else {
       audioEngine.unlock();
-      const ok = viewportRef.current?.startVideoRecording(recordAspect, recordResolution) ?? false;
+      const ok =
+        viewportRef.current?.startVideoRecording(
+          recordAspect,
+          recordResolution,
+          undefined,
+          battleSettings.recordFormat ?? 'mp4',
+        ) ?? false;
       if (ok) {
         setIsRecordingVideo(true);
         isRecordingRef.current = true;
         setToastMsg(null);
       }
     }
-  }, [audioEngine, isRecordingVideo, recordAspect, recordResolution]);
+  }, [audioEngine, clearBattleAutoRecTimers, handleStopBatchBattleShorts, isRecordingVideo, recordAspect, recordResolution]);
 
   const handleToggleRecordLayer = useCallback(() => {
     if (isRecordingLayer) {
@@ -2660,6 +2975,17 @@ export default function App() {
               },
             };
             setVideoClips((prev) => [enriched, ...prev]);
+            if (battleAutoDownloadRef.current) {
+              const ext = clip.format === 'mp4' ? 'mp4' : 'webm';
+              const safeBase = clip.name.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'video-short';
+              const a = document.createElement('a');
+              a.href = clip.url;
+              a.download = `${safeBase}.${ext}`;
+              a.rel = 'noopener';
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+            }
           };
           if (rawFrame) {
             const img = new Image();
@@ -2769,6 +3095,7 @@ export default function App() {
         onBattleHud={setBattleHud}
         onHeroHitMarker={triggerHeroHitMarker}
         onWaveCleared={handleWaveCleared}
+        onAirDropPickup={handleAirDropPickup}
       />
 
       {/* Optional Tilt-Shift Miniature Vignette Overlay */}
@@ -2792,9 +3119,18 @@ export default function App() {
         <QuizHUD quiz={quiz} lang={spelling.voiceLang} shortMode={recordAspect === '9:16'} />
       )}
 
-      {/* Zero-text icon-only controls + pure geometric Sniper crosshair during Mode Tempur */}
+      {/* Battle Top Status HUD (custom username, HP bar, KO kills) + icon-only controls + Sniper crosshair */}
       {battleSettings.active && battleHud && (
         <>
+          <BattleTopHud
+            state={{
+              ...battleHud,
+              heroUsername: battleSettings.heroUsername,
+              showBattleHud: battleSettings.showBattleHud !== false,
+            }}
+            recordAspect={recordAspect}
+            isRecording={isRecordingVideo}
+          />
           {!isRecordingVideo && !hideAllUiForLive && (
             <BattleMiniControls
               state={battleHud}
@@ -3036,14 +3372,25 @@ export default function App() {
 
       {/* Top-Right Utility Controls (hidden cleanly in OBS Live Mode & video recording) */}
       {!liveSettings.active && isRecordingVideo && (
-        <button
-          type="button"
-          onClick={handleToggleRecordVideo}
-          aria-label="Stop Recording"
-          className="fixed top-3 right-3 z-50 w-8 h-8 rounded-full bg-red-600/85 hover:bg-red-500 border border-white/40 flex items-center justify-center shadow-lg animate-pulse cursor-pointer pointer-events-auto"
-        >
-          <span className="w-2.5 h-2.5 rounded-[2px] bg-white" />
-        </button>
+        <div className="fixed top-3 right-3 z-50 flex items-center gap-1.5 pointer-events-auto">
+          {autoRecStatus.active && (
+            <span
+              className="px-2 py-1 rounded-full bg-slate-950/85 border border-rose-500/60 text-[10px] font-mono-num font-black text-rose-100 shadow-lg"
+              aria-label="Recording Countdown"
+            >
+              {autoRecStatus.looping ? `#${autoRecStatus.clipNum} · ` : ''}
+              {formatCountdownSec(autoRecStatus.remainingSec)}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={handleToggleRecordVideo}
+            aria-label="Stop Recording"
+            className="w-8 h-8 rounded-full bg-red-600/85 hover:bg-red-500 border border-white/40 flex items-center justify-center shadow-lg animate-pulse cursor-pointer"
+          >
+            <span className="w-2.5 h-2.5 rounded-[2px] bg-white" />
+          </button>
+        </div>
       )}
       {!liveSettings.active && !isRecordingVideo && (
         <TopRightControls
@@ -3150,6 +3497,11 @@ export default function App() {
           onSpawnGank={handleSpawnGankMotor}
           onShuffleZone={handleShuffleBattleZone}
           onOneClickShort={handleOneClickShort}
+          onStartBatchBattleShorts={handleStartBatchBattleShorts}
+          onStopBatchBattleShorts={handleStopBatchBattleShorts}
+          battleBatchStatus={battleBatchStatus}
+          recordResolution={recordResolution}
+          onChangeRecordResolution={setRecordResolution}
         />
       )}
 
