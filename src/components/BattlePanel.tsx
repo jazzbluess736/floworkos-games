@@ -657,7 +657,7 @@ export function BattleMiniControls({
 
   return (
     <div
-      className="fixed top-16 right-3 z-40 pointer-events-auto flex items-center gap-1 p-1 rounded-xl bg-[#0d131c]/75 border border-slate-500/35 backdrop-blur-sm shadow-xl"
+      className="fixed top-[56px] right-3 z-40 pointer-events-auto flex items-center gap-1 p-1 rounded-lg bg-[#080d16]/88 border border-slate-500/40 shadow-xl"
       aria-label="Battle Controls"
     >
       <button

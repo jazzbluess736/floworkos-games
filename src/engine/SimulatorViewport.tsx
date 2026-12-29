@@ -178,7 +178,21 @@ import {
   type BattleTargetCandidate,
 } from '../sim/battle.ts';
 import { createWeaponVisualSystem } from './weaponFx.ts';
-import { drawStudioOverlaysOnCanvas } from './recordOverlays.ts';
+import { drawStudioOverlaysOnCanvas, type BattleCanvasHudData } from './recordOverlays.ts';
+import {
+  computeCompassHeading,
+  formatCallsign,
+  formatWeaponCooldownPct,
+  getEnglishWeaponHudInfo,
+  projectMinimapBlip,
+  pruneKillFeed,
+  pushKillFeedEntry,
+  updateBattleStreak,
+  type BattleEventBadge,
+  type BattleKillFeedEntry,
+  type BattleMinimapBlip,
+  type BattleStreakState,
+} from '../sim/battleHud.ts';
 import {
   applyTerrainBrush,
   computeCirclePush,
@@ -1595,14 +1609,14 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
       let battleNextAirstrikeAt = 3.2;
       let battleChaseIdx = 0;
       let battleChasePts: Array<{ x: number; z: number }> = [];
-      let latestBattleOverlayHud: {
-        username: string;
-        hpPct: number;
-        kills: number;
-        wave: number;
-        mode: string;
-        enemiesLeft: number;
-      } | null = null;
+      let battleKillFeed: BattleKillFeedEntry[] = [];
+      let battleKillSeq = 0;
+      let battleStreak: BattleStreakState = { count: 0, label: null, lastKoAt: -999 };
+      let battleGhostHpPct = 100;
+      let battleHeroWeaponId = 'bazoka_blok';
+      let battleHeroCooldownSec = 1.0;
+      let battleHeroLastShotAt = -99;
+      let latestBattleOverlayHud: BattleCanvasHudData | null = null;
 
       // Hero glowing Aura ring (tinted per HeroSkinPreset)
       const heroAuraGeo = new THREE.RingGeometry(1.15, 1.85, 32);
@@ -5076,6 +5090,13 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
           battleNextAirDropAt = clockElapsed + 3.8;
           battleNextAirstrikeAt = clockElapsed + 2.8;
           battleChaseIdx = 0;
+          battleKillFeed = [];
+          battleKillSeq = 0;
+          battleStreak = { count: 0, label: null, lastKoAt: -999 };
+          battleGhostHpPct = 100;
+          battleHeroWeaponId = 'bazoka_blok';
+          battleHeroCooldownSec = 1.0;
+          battleHeroLastShotAt = -99;
           battleChasePts = computeChaseWaypoints(
             computeBattleArenaLimit(cur.terrain.size, battleCfg?.wideSpread ?? true),
             clockElapsed + Math.random() * 10,
@@ -5228,9 +5249,24 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
             koPos?: THREE.Vector3,
             wasSniperShot = false,
           ) => {
+            const heroCallsign = formatCallsign(sanitizeHeroUsername(battleCfg.heroUsername) || 'PLAYER', 10);
+            const isMeteor = shooterName === 'METEOR';
             if (targetId === heroId) {
               battleStats.deaths += 1;
               battleStats.lastEvent = `${shooterName} KO KAMU!`;
+              battleKillSeq += 1;
+              battleKillFeed = pushKillFeedEntry(
+                battleKillFeed,
+                {
+                  id: `kf_${battleKillSeq}`,
+                  killer: isMeteor ? 'METEOR' : formatCallsign(shooterName, 9),
+                  victim: heroCallsign,
+                  weaponTag: isMeteor ? 'STRIKE' : 'KO',
+                  heroInvolved: 'victim',
+                  createdAt: clockElapsed,
+                },
+                clockElapsed,
+              );
               return;
             }
             const heroScored = shooterId === heroId;
@@ -5261,6 +5297,7 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
             }
             if (heroScored) {
               battleLastKoAt = clockElapsed;
+              battleStreak = updateBattleStreak(battleStreak, clockElapsed, 6.2);
               emitHitMarker('kill');
               const dramaticKill =
                 wasSniperShot ||
@@ -5272,6 +5309,27 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
                 cameraShake = Math.max(cameraShake, targetMeta.isBoss ? 0.55 : 0.34);
               }
             }
+            const heroWTag = isMeteor
+              ? 'METEOR'
+              : wasSniperShot
+                ? 'RAIL'
+                : heroScored
+                  ? getEnglishWeaponHudInfo(battleHeroWeaponId).name.split(' ')[0]
+                  : 'KO';
+            battleKillSeq += 1;
+            battleKillFeed = pushKillFeedEntry(
+              battleKillFeed,
+              {
+                id: `kf_${battleKillSeq}`,
+                killer: isMeteor ? 'METEOR' : heroScored ? heroCallsign : formatCallsign(shooterName, 9),
+                victim: targetMeta.isBoss ? 'BOSS' : formatCallsign(targetMeta.name, 9),
+                weaponTag: heroWTag,
+                heroInvolved: heroScored ? 'killer' : 'none',
+                isBoss: Boolean(targetMeta.isBoss),
+                createdAt: clockElapsed,
+              },
+              clockElapsed,
+            );
             if (isMonsterAsset(targetMeta)) {
               battleStats.monsterKos += 1;
               battleStats.lastEvent = `KO ${targetMeta.name}!`;
@@ -5836,6 +5894,11 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
               0.22,
               (baseSpec.cooldownSec * roleCdMult) / Math.max(0.4, battleCfg.fireRateMult || 1),
             );
+            if (isHero) {
+              battleHeroWeaponId = baseSpec.weaponId;
+              battleHeroCooldownSec = effCooldown;
+              battleHeroLastShotAt = agent.lastShotAt;
+            }
             if (
               move.shouldShoot &&
               targetEntry &&
@@ -5843,6 +5906,7 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
               clockElapsed - agent.lastShotAt >= effCooldown
             ) {
               agent.lastShotAt = clockElapsed;
+              if (isHero) battleHeroLastShotAt = clockElapsed;
               fireBattleWeapon(id, entry, baseSpec, targetEntry, agent.targetId);
             }
           }
@@ -6050,26 +6114,126 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
           const heroBagLive = heroId ? battleAgentMap.get(heroId) : undefined;
           const totalKillsLive = computeBattleTotalKills(battleStats);
           const heroHpPctLive = Math.round((heroBagLive?.hp ?? 1) * 100);
+          if (heroHpPctLive >= battleGhostHpPct) {
+            battleGhostHpPct = heroHpPctLive;
+          } else {
+            battleGhostHpPct = Math.max(heroHpPctLive, battleGhostHpPct - dt * 28);
+          }
           const cleanUsername = sanitizeHeroUsername(battleCfg.heroUsername);
+          const heroPosLive = battleHeroEntry?.rig.root.position;
+          const heroYawLive = battleHeroEntry?.rig.root.rotation.y ?? 0;
+          const compassLive = computeCompassHeading(heroYawLive);
+          const radarRangeLive = Math.max(48, Math.min(95, arenaLimit * 1.15));
+          const minimapBlipsLive: BattleMinimapBlip[] = [];
+          if (heroPosLive) {
+            minimapBlipsLive.push({
+              id: 'hero',
+              kind: 'hero',
+              nx: 0,
+              ny: 0,
+              yawRad: heroYawLive,
+            });
+            for (const [cid, ce] of combatantEntries) {
+              if (cid === heroId || !ce.rig.root.visible) continue;
+              const p = projectMinimapBlip(ce.rig.root.position.x, ce.rig.root.position.z, heroPosLive.x, heroPosLive.z, radarRangeLive);
+              minimapBlipsLive.push({
+                id: cid,
+                kind: ce.meta.isBoss
+                  ? 'boss'
+                  : isMonsterAsset(ce.meta)
+                    ? 'monster'
+                    : isGankMotorAsset(ce.meta)
+                      ? 'gank'
+                      : 'rival',
+                nx: p.nx,
+                ny: p.ny,
+                clamped: p.clamped,
+              });
+            }
+            if (activeAirDrop) {
+              const p = projectMinimapBlip(activeAirDrop.x, activeAirDrop.z, heroPosLive.x, heroPosLive.z, radarRangeLive);
+              minimapBlipsLive.push({ id: 'airdrop', kind: 'airdrop', nx: p.nx, ny: p.ny, clamped: p.clamped });
+            }
+            airstrikes.forEach((s, idx) => {
+              if (!s.active) return;
+              const p = projectMinimapBlip(s.x, s.z, heroPosLive.x, heroPosLive.z, radarRangeLive);
+              minimapBlipsLive.push({ id: `m_${idx}`, kind: 'meteor', nx: p.nx, ny: p.ny, clamped: p.clamped });
+            });
+          }
+
+          battleKillFeed = pruneKillFeed(battleKillFeed, clockElapsed, 6.5);
+          const streakActiveLabel =
+            battleStreak.label && clockElapsed - battleStreak.lastKoAt <= 2.4
+              ? battleStreak.label
+              : null;
+
+          const lockedDistMLive =
+            battleHeroEntry && battleHeroTargetEntry
+              ? Math.round(battleHeroEntry.rig.root.position.distanceTo(battleHeroTargetEntry.rig.root.position))
+              : null;
+          const weaponHudLive = getEnglishWeaponHudInfo(battleHeroWeaponId, {
+            cooldownPct: formatWeaponCooldownPct(clockElapsed - battleHeroLastShotAt, battleHeroCooldownSec),
+            cooldownSec: battleHeroCooldownSec,
+            fireRateMult: battleCfg.fireRateMult || 1,
+            lockedDistM: lockedDistMLive,
+          });
+
+          const activeEventBadgeLive: BattleEventBadge | null = (() => {
+            if (activeAirDrop && heroPosLive) {
+              const d = Math.round(Math.hypot(activeAirDrop.x - heroPosLive.x, activeAirDrop.z - heroPosLive.z));
+              return {
+                kind: 'AIRDROP',
+                label: activeAirDrop.landed ? 'DROP READY' : 'AIRDROP',
+                distM: d,
+                color: '#38bdf8',
+              };
+            }
+            const firstStrike = airstrikes.find((s) => s.active);
+            if (firstStrike && heroPosLive) {
+              const d = Math.round(Math.hypot(firstStrike.x - heroPosLive.x, firstStrike.z - heroPosLive.z));
+              return {
+                kind: 'METEOR',
+                label: 'METEOR',
+                distM: d,
+                color: '#ef4444',
+              };
+            }
+            return null;
+          })();
+
+          const zoneCodeLive = (battleCfg.activeZoneId ?? 'center')
+            .replace('corner_', '')
+            .replace('edge_', '')
+            .replace('center', 'MID')
+            .toUpperCase();
+          const radarSweepDegLive = Math.round((clockElapsed * 145) % 360);
+
           latestBattleOverlayHud = {
             username: cleanUsername || 'PLAYER',
             hpPct: heroHpPctLive,
+            ghostHpPct: Math.round(battleGhostHpPct),
             kills: totalKillsLive,
             wave: battleCfg.waveNumber ?? 1,
             mode: battleCfg.battleMode ?? 'ffa',
             enemiesLeft: rivalAliveCount + monsterAliveCount + gankAliveCount,
+            compassDeg: compassLive.deg,
+            compassLabel: compassLive.cardinal,
+            zoneCode: zoneCodeLive,
+            radarSweepDeg: radarSweepDegLive,
+            weaponHud: weaponHudLive,
+            minimapBlips: minimapBlipsLive,
+            killFeed: battleKillFeed,
+            streakLabel: streakActiveLabel,
+            activeEventBadge: activeEventBadgeLive,
           };
 
-          if (clockElapsed - battleHudEmitAt >= 0.2) {
+          if (clockElapsed - battleHudEmitAt >= 0.14) {
             battleHudEmitAt = clockElapsed;
-            const sniperDistanceM =
-              battleHeroEntry && battleHeroTargetEntry
-                ? Math.round(battleHeroEntry.rig.root.position.distanceTo(battleHeroTargetEntry.rig.root.position))
-                : null;
             cur.onBattleHud?.({
               active: true,
               heroName: battleHeroEntry?.meta.name ?? 'Roblox',
               heroHpPct: heroHpPctLive,
+              heroGhostHpPct: Math.round(battleGhostHpPct),
               heroKos: battleStats.heroKos,
               monsterKos: battleStats.monsterKos,
               gankKos: battleStats.gankKos,
@@ -6081,7 +6245,7 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
               activeTargetName: heroTargetName,
               lastEvent: battleStats.lastEvent,
               sniperActive: heroSniperActive,
-              sniperDistanceM,
+              sniperDistanceM: lockedDistMLive,
               cameraPreset: battleEffectiveCamPreset,
               zoneLabel: battleCfg.activeZoneLabel,
               battleMode: battleCfg.battleMode ?? 'ffa',
@@ -6090,6 +6254,16 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
               heroUsername: cleanUsername || 'PLAYER',
               totalKills: totalKillsLive,
               showBattleHud: battleCfg.showBattleHud !== false,
+              compassDeg: compassLive.deg,
+              compassLabel: compassLive.cardinal,
+              zoneCode: zoneCodeLive,
+              radarSweepDeg: radarSweepDegLive,
+              weaponHud: weaponHudLive,
+              minimapBlips: minimapBlipsLive,
+              killFeed: battleKillFeed,
+              streakCount: battleStreak.count,
+              streakLabel: streakActiveLabel,
+              activeEventBadge: activeEventBadgeLive,
             });
           }
         }

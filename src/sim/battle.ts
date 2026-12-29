@@ -1,6 +1,12 @@
 import type { SceneObject, TimeOfDay, Vec3 } from './types.ts';
 import type { WeaponArchetype } from './weapons.ts';
 import type { SceneThemeEffect } from './studioPro.ts';
+import type {
+  BattleEventBadge,
+  BattleKillFeedEntry,
+  BattleMinimapBlip,
+  BattleWeaponHudInfo,
+} from './battleHud.ts';
 
 export type BattleCameraPreset = 'wide' | 'top' | 'follow' | 'sniper';
 export type BattleDirectorAngle = 'wide' | 'follow' | 'sniper' | 'closeup';
@@ -165,6 +171,18 @@ export interface BattleHudState {
   heroUsername?: string;
   totalKills?: number;
   showBattleHud?: boolean;
+  /** Rich tactical game HUD telemetry (zero Indonesian text) */
+  heroGhostHpPct?: number;
+  compassDeg?: number;
+  compassLabel?: 'N' | 'NE' | 'E' | 'SE' | 'S' | 'SW' | 'W' | 'NW';
+  weaponHud?: BattleWeaponHudInfo | null;
+  minimapBlips?: BattleMinimapBlip[];
+  killFeed?: BattleKillFeedEntry[];
+  streakCount?: number;
+  streakLabel?: string | null;
+  activeEventBadge?: BattleEventBadge | null;
+  zoneCode?: string;
+  radarSweepDeg?: number;
 }
 
 export type BattleMoveMode = 'chase' | 'roam_fire' | 'retreat_fire';

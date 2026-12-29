@@ -139,10 +139,10 @@ import {
 } from './components/SpellingPanel.tsx';
 import {
   BattleMiniControls,
-  BattleTopHud,
   HitMarkerOverlay,
   SniperScopeOverlay,
 } from './components/BattlePanel.tsx';
+import { BattleGameHud } from './components/BattleGameHud.tsx';
 import {
   ALLY_ROBLOX_COLORS,
   BATTLE_BOSS_SCALE,
@@ -3122,7 +3122,7 @@ export default function App() {
       {/* Battle Top Status HUD (custom username, HP bar, KO kills) + icon-only controls + Sniper crosshair */}
       {battleSettings.active && battleHud && (
         <>
-          <BattleTopHud
+          <BattleGameHud
             state={{
               ...battleHud,
               heroUsername: battleSettings.heroUsername,
@@ -3130,6 +3130,7 @@ export default function App() {
             }}
             recordAspect={recordAspect}
             isRecording={isRecordingVideo}
+            hideChromeForLive={hideAllUiForLive}
           />
           {!isRecordingVideo && !hideAllUiForLive && (
             <BattleMiniControls
