@@ -65,3 +65,13 @@ Semua fitur dirancang berjalan **100% di browser modern** (Windows, macOS, Linux
 - [x] 36. **Folder Modular Peta (`src/maps/*.ts` Auto-Registry)**: Memecah setiap peta/preset menjadi **1 file mandiri per map** (terrain, penempatan objek, tema warna, & daftar edukasi) yang otomatis muncul di tab `PETA` & `Live Studio` lewat `scripts/sync-plugins.mjs` + Vite watcher.
 - [x] 37. **Drop-In Runtime Plugins (`public/plugins/` + Auto-Index Script)**: Folder & generator `public/plugins/index.json` sudah siap; auto-loader runtime `.glb`/`.zip` dan `.json` terintegrasi langsung di menu `Pro → Pack & Plugin` tanpa menyentuh kode inti (tetap kompatibel 100% dengan hosting statis Cloudflare Pages).
 
+## I. Mode Tempur & YT Shorts v2 (Aksi & Retensi Tinggi)
+
+- [x] 38. **Auto-Director Kamera Shorts (Anti-Bosan)**: Kamera otomatis bergantian antara *wide* → *follow* → *close-up* singkat saat KO → *sniper* → *wide* tiap beberapa detik sambil tetap mengunci hero di tengah crop `9:16`.
+- [x] 39. **Slow-Mo Final Hit / Kill-Cam Mini**: Saat hero berhasil menembak mati musuh dengan sniper atau menjatuhkan Monster/Gank/Boss, aktifkan *slow-mo* dramatis singkat (`~0.55s`) plus zoom/getar halus.
+- [x] 40. **Gelombang Musuh (*Wave Escalation*)**: Eskalasi otomatis **Wave 1** (Rival Roblox) → **Wave 2** (+ Gank Motor & Monster) → **Wave 3** (**Boss Monster Raksasa** ukuran besar & HP tebal), lalu otomatis looping saat gelombang bersih.
+- [x] 41. **Rintangan & Cover Arena Acak (Barricade + Tong Meledak)**: Saat perang mulai atau zona diacak, otomatis muncul barikade cover dan **tong merah peledak** di sekitar arena yang bisa meledak berantai (*chain detonation*) saat tertembak.
+- [x] 42. **Efek Visual Makin "Nendang"**: *Muzzle flash* lebih hidup, jejak asap roket/peluru, **hit-marker geometris SVG tanpa teks** saat tembakan hero mengenai target, serta *camera shake* tajam saat menembak sniper atau terjadi ledakan dekat.
+- [x] 43. **Preset *"1-Klik Rekam Short"***: Satu tombol yang langsung mengacak zona map (tidak berulang), waktu/cuaca, senjata hero, menyalakan `9:16` bersih tanpa teks, mengaktifkan Auto-Director + Wave + Kill-Cam, lalu langsung memulai tempur.
+- [x] 44. **Mode Duel `FFA` / `Team War` / `1 vs Boss`**: Pilihan mode bertempur — *Free-for-All*, *Team War* (Hero + sekutu Roblox tanpa *friendly fire* vs Monster & Gank), serta *1 vs Boss* (Hero vs Boss Monster raksasa).
+

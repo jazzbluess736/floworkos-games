@@ -137,15 +137,20 @@ import {
   WordBuilderHUD,
   type SpellingHudState,
 } from './components/SpellingPanel.tsx';
-import { BattleMiniControls, SniperScopeOverlay } from './components/BattlePanel.tsx';
+import { BattleMiniControls, HitMarkerOverlay, SniperScopeOverlay } from './components/BattlePanel.tsx';
 import {
+  ALLY_ROBLOX_COLORS,
+  BATTLE_BOSS_SCALE,
   DEFAULT_BATTLE_SETTINGS,
   GANK_MOTOR_COLORS,
   MONSTER_COLORS,
   RIVAL_ROBLOX_COLORS,
+  buildOneClickShortConfig,
+  computeArenaCoverLayout,
   computeBattleArenaLimit,
   computeBattleSpawnPositions,
   computeBattleZoneAnchor,
+  computeWaveConfig,
   isRobloxCharacter,
   resolveBattleZone,
   type BattleHudState,
@@ -509,6 +514,16 @@ export default function App() {
     };
   }, [audioEngine, battleSettings.active]);
   const [battleHud, setBattleHud] = useState<BattleHudState | null>(null);
+  const [heroHitMarker, setHeroHitMarker] = useState<{ kind: 'hit' | 'kill'; seq: number } | null>(null);
+  const hitMarkerTimerRef = useRef<number | null>(null);
+  const triggerHeroHitMarker = useCallback((kind: 'hit' | 'kill') => {
+    setHeroHitMarker((prev) => ({ kind, seq: (prev?.seq ?? 0) + 1 }));
+    if (hitMarkerTimerRef.current !== null) window.clearTimeout(hitMarkerTimerRef.current);
+    hitMarkerTimerRef.current = window.setTimeout(() => {
+      setHeroHitMarker(null);
+      hitMarkerTimerRef.current = null;
+    }, kind === 'kill' ? 320 : 180);
+  }, []);
   const [wordPlaylists, setWordPlaylists] = useState<WordPlaylist[]>(() => loadWordPlaylists());
   const [ecoMode, setEcoMode] = useState<boolean>(() => {
     try {
@@ -1866,144 +1881,390 @@ export default function App() {
     showToast(`${biker.name} meluncur di (${Math.round(spot.x)}, ${Math.round(spot.z)})!`);
   }, [objects, terrain, battleSettings.wideSpread, gankCountInScene, showToast]);
 
+  const buildArenaCoverObjects = useCallback(
+    (anchor: { x: number; z: number }, arenaLimit: number, seed: number): SceneObject[] => {
+      const specs = computeArenaCoverLayout(anchor, arenaLimit, seed);
+      const props: SceneObject[] = [];
+      specs.forEach((sp, i) => {
+        const gy = sampleTerrainHeight(terrain, sp.x, sp.z);
+        const created = createSceneObjectFromCatalog(
+          sp.kind === 'barrier' ? 'barrier' : 'crate',
+          { x: sp.x, y: gy, z: sp.z },
+        );
+        if (!created) return;
+        props.push({
+          ...created,
+          id: `bprop_${sp.kind}_${Date.now().toString(36)}_${i}`,
+          name: sp.kind === 'barrier' ? `Cover ${i + 1}` : `Tong Peledak ${i + 1}`,
+          rotationY: sp.rotationY,
+          color: sp.kind === 'barrier' ? '#94a3b8' : '#dc2626',
+          isBattleProp: true,
+          isExplosiveBarrel: sp.kind === 'barrel',
+        });
+      });
+      return props;
+    },
+    [terrain],
+  );
+
+  const launchBattleSession = useCallback(
+    (overrideCfg?: {
+      zoneId?: BattleZoneId;
+      battleMode?: BattleSettings['battleMode'];
+      waveMode?: boolean;
+      waveNumber?: number;
+      autoDirector?: boolean;
+      killCamSlowMo?: boolean;
+      spawnCoverProps?: boolean;
+      heroWeaponId?: string;
+      recordAspect?: '16:9' | '9:16';
+      timeOfDay?: TimeOfDay;
+      weatherEffect?: SceneThemeEffect;
+    }) => {
+      audioEngine.unlock();
+      const hero = objects.find((o) => o.isMainVehicle && o.assetId === 'roblox_avatar');
+      if (!hero) {
+        showToast('Pilih Karakter Roblox sebagai Utama terlebih dahulu.');
+        return;
+      }
+
+      if (overrideCfg?.recordAspect) setRecordAspect(overrideCfg.recordAspect);
+      if (overrideCfg?.timeOfDay) {
+        const tod = overrideCfg.timeOfDay;
+        setVisual((v) => ({ ...v, timeOfDay: tod, ...TIME_OF_DAY_PRESETS[tod] }));
+      }
+      if (overrideCfg?.weatherEffect) setThemeEffect(overrideCfg.weatherEffect);
+
+      const effMode = overrideCfg?.battleMode ?? battleSettings.battleMode ?? 'ffa';
+      const effWaveMode = overrideCfg?.waveMode ?? Boolean(battleSettings.waveMode);
+      const effWaveNum = overrideCfg?.waveNumber ?? 1;
+      const effSpawnCover = overrideCfg?.spawnCoverProps ?? battleSettings.spawnCoverProps !== false;
+      const arenaLimit = computeBattleArenaLimit(terrain.size, battleSettings.wideSpread);
+      const chosenZone = resolveBattleZone(
+        overrideCfg?.zoneId ?? battleSettings.arenaZone ?? 'random',
+        lastBattleZoneRef.current,
+      );
+      lastBattleZoneRef.current = chosenZone.id;
+      const zoneSeed = Date.now() * 0.001 + Math.random() * 17;
+      const zoneAnchor = computeBattleZoneAnchor(chosenZone.id, arenaLimit, zoneSeed);
+      const heroGy = sampleTerrainHeight(terrain, zoneAnchor.x, zoneAnchor.z);
+      const heroNextPos = { x: zoneAnchor.x, y: heroGy, z: zoneAnchor.z };
+      const takenPts: Array<{ x: number; z: number }> = [{ x: zoneAnchor.x, z: zoneAnchor.z }];
+
+      // Remove previous battle cover/props & temporary boss/ally spawns for clean reset
+      const keptObjects = objects.filter(
+        (o) =>
+          !o.isBattleProp &&
+          !o.isBoss &&
+          !(o.battleTeam === 'hero' && o.id !== hero.id),
+      );
+      const existingRivals = keptObjects.filter(
+        (o) => o.assetId === 'roblox_avatar' && o.id !== hero.id && o.visible,
+      );
+      const existingMonsters = keptObjects.filter((o) => o.assetId === 'monster_titan' && o.visible);
+      const existingGanks = keptObjects.filter((o) => o.assetId === 'gank_motor' && o.visible);
+
+      const waveCfg = effWaveMode ? computeWaveConfig(effWaveNum) : null;
+      const desiredRivals = waveCfg
+        ? waveCfg.rivals
+        : effMode === 'boss'
+          ? 0
+          : effMode === 'team'
+            ? 2
+            : battleSettings.targetRoblox
+              ? battleSettings.rivalCount
+              : 0;
+      const desiredMonsters = waveCfg
+        ? waveCfg.monsters
+        : effMode === 'boss'
+          ? 0
+          : battleSettings.targetMonsters
+            ? battleSettings.monsterCount
+            : 0;
+      const desiredGanks = waveCfg
+        ? waveCfg.ganks
+        : effMode === 'boss'
+          ? 1
+          : battleSettings.targetGanks
+            ? battleSettings.gankCount
+            : 0;
+      const spawnBossNow = Boolean(effMode === 'boss' || waveCfg?.spawnBoss);
+
+      const updatesById = new Map<string, Partial<SceneObject>>();
+      updatesById.set(hero.id, {
+        position: heroNextPos,
+        battleTeam: 'hero',
+        ...(overrideCfg?.heroWeaponId ? { weaponOverride: overrideCfg.heroWeaponId } : {}),
+      });
+
+      const toRelocate = [...existingRivals, ...existingMonsters, ...existingGanks];
+      if (toRelocate.length > 0) {
+        const respreadSpots = computeBattleSpawnPositions(heroNextPos, toRelocate.length, arenaLimit, {
+          existingPoints: takenPts,
+          minRadiusRatio: 0.36,
+          maxRadiusRatio: 0.92,
+          minSeparation: Math.max(24, arenaLimit * 0.28),
+          angleOffset: Math.random() * Math.PI * 2,
+        });
+        toRelocate.forEach((o, i) => {
+          const sp = respreadSpots[i];
+          if (sp) {
+            updatesById.set(o.id, {
+              position: { x: sp.x, y: sampleTerrainHeight(terrain, sp.x, sp.z), z: sp.z },
+              battleTeam: 'enemy',
+            });
+            takenPts.push({ x: sp.x, z: sp.z });
+          }
+        });
+      }
+
+      const spawned: SceneObject[] = [];
+      const rivalNeeded = Math.max(0, desiredRivals - existingRivals.length);
+      const monsterNeeded = Math.max(0, desiredMonsters - existingMonsters.length);
+      const gankNeeded = Math.max(0, desiredGanks - existingGanks.length);
+
+      // In Team War mode, spawn 2 loyal Roblox allies (no friendly fire!)
+      if (effMode === 'team') {
+        const allySpots = computeBattleSpawnPositions(heroNextPos, 2, arenaLimit, {
+          palette: ALLY_ROBLOX_COLORS,
+          centerOverride: zoneAnchor,
+          minRadiusRatio: 0.14,
+          maxRadiusRatio: 0.26,
+          minSeparation: 10,
+          angleOffset: 0.8 + Math.random() * Math.PI,
+          existingPoints: takenPts,
+        });
+        allySpots.forEach((sp, idx) => {
+          const gy = sampleTerrainHeight(terrain, sp.x, sp.z);
+          const created = createSceneObjectFromCatalog('roblox_avatar', { x: sp.x, y: gy, z: sp.z });
+          if (created) {
+            spawned.push({
+              ...created,
+              name: `Ally ${idx + 1}`,
+              color: sp.color,
+              isMainVehicle: false,
+              isSecondaryVehicle: false,
+              battleTeam: 'hero',
+            });
+            takenPts.push({ x: sp.x, z: sp.z });
+          }
+        });
+      }
+
+      if (rivalNeeded > 0) {
+        const spots = computeBattleSpawnPositions(heroNextPos, rivalNeeded, arenaLimit, {
+          palette: RIVAL_ROBLOX_COLORS,
+          minRadiusRatio: 0.36,
+          maxRadiusRatio: 0.92,
+          minSeparation: Math.max(24, arenaLimit * 0.28),
+          angleOffset: 0.4 + Math.random() * Math.PI * 2,
+          existingPoints: takenPts,
+        });
+        spots.forEach((sp, idx) => {
+          const gy = sampleTerrainHeight(terrain, sp.x, sp.z);
+          const created = createSceneObjectFromCatalog('roblox_avatar', { x: sp.x, y: gy, z: sp.z });
+          if (created) {
+            spawned.push({
+              ...created,
+              name: `Rival Roblox ${existingRivals.length + idx + 1}`,
+              color: sp.color,
+              isMainVehicle: false,
+              isSecondaryVehicle: false,
+              battleTeam: 'enemy',
+            });
+            takenPts.push({ x: sp.x, z: sp.z });
+          }
+        });
+      }
+      if (monsterNeeded > 0) {
+        const spots = computeBattleSpawnPositions(heroNextPos, monsterNeeded, arenaLimit, {
+          palette: MONSTER_COLORS,
+          angleOffset: 1.75 + Math.random() * Math.PI * 2,
+          minRadiusRatio: 0.42,
+          maxRadiusRatio: 0.92,
+          minSeparation: Math.max(28, arenaLimit * 0.32),
+          existingPoints: takenPts,
+        });
+        spots.forEach((sp, idx) => {
+          const gy = sampleTerrainHeight(terrain, sp.x, sp.z);
+          const created = createSceneObjectFromCatalog('monster_titan', { x: sp.x, y: gy, z: sp.z });
+          if (created) {
+            spawned.push({
+              ...created,
+              name: `Monster Raksasa ${existingMonsters.length + idx + 1}`,
+              color: sp.color,
+              isMainVehicle: false,
+              isSecondaryVehicle: false,
+              battleTeam: 'enemy',
+            });
+            takenPts.push({ x: sp.x, z: sp.z });
+          }
+        });
+      }
+      if (gankNeeded > 0) {
+        const spots = computeBattleSpawnPositions(heroNextPos, gankNeeded, arenaLimit, {
+          palette: GANK_MOTOR_COLORS,
+          angleOffset: 3.1 + Math.random() * Math.PI * 2,
+          minRadiusRatio: 0.38,
+          maxRadiusRatio: 0.92,
+          minSeparation: Math.max(24, arenaLimit * 0.28),
+          existingPoints: takenPts,
+        });
+        spots.forEach((sp, idx) => {
+          const gy = sampleTerrainHeight(terrain, sp.x, sp.z);
+          const created = createSceneObjectFromCatalog('gank_motor', { x: sp.x, y: gy, z: sp.z });
+          if (created) {
+            spawned.push({
+              ...created,
+              name: `Gank Motor ${existingGanks.length + idx + 1}`,
+              color: sp.color,
+              isMainVehicle: false,
+              isSecondaryVehicle: false,
+              battleTeam: 'enemy',
+            });
+            takenPts.push({ x: sp.x, z: sp.z });
+          }
+        });
+      }
+
+      if (spawnBossNow) {
+        const bSpots = computeBattleSpawnPositions(heroNextPos, 1, arenaLimit, {
+          centerOverride: zoneAnchor,
+          minRadiusRatio: 0.28,
+          maxRadiusRatio: 0.45,
+          minSeparation: 20,
+          angleOffset: Math.random() * Math.PI * 2,
+          existingPoints: takenPts,
+        });
+        const bSp = bSpots[0];
+        if (bSp) {
+          const gy = sampleTerrainHeight(terrain, bSp.x, bSp.z);
+          const created = createSceneObjectFromCatalog('monster_titan', { x: bSp.x, y: gy, z: bSp.z });
+          if (created) {
+            spawned.push({
+              ...created,
+              name: `BOSS TITAN`,
+              color: '#991b1b',
+              scale: waveCfg?.bossScale ?? BATTLE_BOSS_SCALE,
+              isMainVehicle: false,
+              isSecondaryVehicle: false,
+              battleTeam: 'enemy',
+              isBoss: true,
+            });
+            takenPts.push({ x: bSp.x, z: bSp.z });
+          }
+        }
+      }
+
+      if (effSpawnCover) {
+        spawned.push(...buildArenaCoverObjects(zoneAnchor, arenaLimit, zoneSeed));
+      }
+
+      setObjects([
+        ...keptObjects.map((o) => (updatesById.has(o.id) ? { ...o, ...updatesById.get(o.id)! } : o)),
+        ...spawned,
+      ]);
+      setSpelling((s) => ({ ...s, active: false }));
+      setSpellingHud(null);
+      setQuiz((q) => ({ ...q, active: false, targetObjectId: null }));
+      setBrush((b) => ({ ...b, tool: 'none' }));
+      setRunSettings((r) => ({ ...r, active: false, paused: false, drawingTrack: false, autoTraffic: true }));
+      setBattleSettings((b) => ({
+        ...b,
+        active: true,
+        battleMode: effMode,
+        waveMode: effWaveMode,
+        waveNumber: effWaveNum,
+        autoDirector: overrideCfg?.autoDirector ?? b.autoDirector,
+        killCamSlowMo: overrideCfg?.killCamSlowMo ?? b.killCamSlowMo,
+        spawnCoverProps: effSpawnCover,
+        sniperMode: overrideCfg?.heroWeaponId ? overrideCfg.heroWeaponId === 'sniper_rail' : b.sniperMode,
+        cameraPreset: overrideCfg?.heroWeaponId === 'sniper_rail' ? 'sniper' : b.cameraPreset,
+        activeZoneId: chosenZone.id,
+        activeZoneLabel: chosenZone.label,
+        zoneVersion: (b.zoneVersion ?? 0) + 1,
+      }));
+      viewportRef.current?.switchActiveVehicle(hero.id);
+      setMode('play');
+    },
+    [audioEngine, objects, battleSettings, terrain, buildArenaCoverObjects, showToast],
+  );
+
   const handleStartBattle = useCallback(() => {
-    audioEngine.unlock();
-    const hero = objects.find((o) => o.isMainVehicle && o.assetId === 'roblox_avatar');
-    if (!hero) {
-      showToast('Pilih Karakter Roblox sebagai Utama terlebih dahulu.');
-      return;
-    }
-    const arenaLimit = computeBattleArenaLimit(terrain.size, battleSettings.wideSpread);
-    const chosenZone = resolveBattleZone(battleSettings.arenaZone ?? 'random', lastBattleZoneRef.current);
-    lastBattleZoneRef.current = chosenZone.id;
-    const zoneAnchor = computeBattleZoneAnchor(chosenZone.id, arenaLimit, Date.now() * 0.001);
-    const heroGy = sampleTerrainHeight(terrain, zoneAnchor.x, zoneAnchor.z);
-    const heroNextPos = { x: zoneAnchor.x, y: heroGy, z: zoneAnchor.z };
-    const takenPts: Array<{ x: number; z: number }> = [{ x: zoneAnchor.x, z: zoneAnchor.z }];
+    launchBattleSession();
+  }, [launchBattleSession]);
 
-    const existingRivals = objects.filter((o) => o.assetId === 'roblox_avatar' && o.id !== hero.id && o.visible);
-    const existingMonsters = objects.filter((o) => o.assetId === 'monster_titan' && o.visible);
-    const existingGanks = objects.filter((o) => o.assetId === 'gank_motor' && o.visible);
+  const handleOneClickShort = useCallback(() => {
+    const preset = buildOneClickShortConfig(Date.now() * 0.001 + Math.random() * 100, lastBattleZoneRef.current);
+    launchBattleSession({
+      zoneId: preset.zone.id,
+      battleMode: preset.battleMode,
+      waveMode: true,
+      waveNumber: 1,
+      autoDirector: true,
+      killCamSlowMo: true,
+      spawnCoverProps: true,
+      heroWeaponId: preset.heroWeaponId,
+      recordAspect: '9:16',
+      timeOfDay: preset.timeOfDay,
+      weatherEffect: preset.weatherEffect,
+    });
+  }, [launchBattleSession]);
 
-    const rivalNeeded = battleSettings.targetRoblox ? Math.max(0, battleSettings.rivalCount - existingRivals.length) : 0;
-    const monsterNeeded = battleSettings.targetMonsters ? Math.max(0, battleSettings.monsterCount - existingMonsters.length) : 0;
-    const gankNeeded = battleSettings.targetGanks ? Math.max(0, battleSettings.gankCount - existingGanks.length) : 0;
+  const handleWaveCleared = useCallback(
+    (finishedWave: number) => {
+      const nextWave = finishedWave + 1;
+      const hero = objects.find((o) => o.isMainVehicle && o.assetId === 'roblox_avatar');
+      if (!hero) return;
+      const arenaLimit = computeBattleArenaLimit(terrain.size, battleSettings.wideSpread);
+      const waveCfg = computeWaveConfig(nextWave);
+      const heroPos = hero.position;
+      const takenPts: Array<{ x: number; z: number }> = [{ x: heroPos.x, z: heroPos.z }];
+      const waveSpawns: SceneObject[] = [];
 
-    // Move Hero to the chosen/random zone anchor, while scattering ALL enemies across the ENTIRE map!
-    const updatesById = new Map<string, { x: number; y: number; z: number }>();
-    updatesById.set(hero.id, heroNextPos);
-    const toRelocate = [...existingRivals, ...existingMonsters, ...existingGanks];
-    if (toRelocate.length > 0) {
-      const respreadSpots = computeBattleSpawnPositions(heroNextPos, toRelocate.length, arenaLimit, {
-        existingPoints: takenPts,
-        minRadiusRatio: 0.36,
-        maxRadiusRatio: 0.92,
-        minSeparation: Math.max(24, arenaLimit * 0.28),
-        angleOffset: Math.random() * Math.PI * 2,
-      });
-      toRelocate.forEach((o, i) => {
-        const sp = respreadSpots[i];
-        if (sp) {
-          updatesById.set(o.id, { x: sp.x, y: sampleTerrainHeight(terrain, sp.x, sp.z), z: sp.z });
-          takenPts.push({ x: sp.x, z: sp.z });
-        }
-      });
-    }
+      const spawnBatch = (assetId: string, count: number, palette: readonly string[], prefix: string, boss = false) => {
+        if (count <= 0) return;
+        const spots = computeBattleSpawnPositions(heroPos, count, arenaLimit, {
+          palette,
+          minRadiusRatio: 0.3,
+          maxRadiusRatio: 0.88,
+          minSeparation: 20,
+          angleOffset: Math.random() * Math.PI * 2,
+          existingPoints: takenPts,
+        });
+        spots.forEach((sp, idx) => {
+          const gy = sampleTerrainHeight(terrain, sp.x, sp.z);
+          const created = createSceneObjectFromCatalog(assetId, { x: sp.x, y: gy, z: sp.z });
+          if (created) {
+            waveSpawns.push({
+              ...created,
+              id: `wv_${nextWave}_${assetId}_${Date.now().toString(36)}_${idx}`,
+              name: boss ? `BOSS W${nextWave}` : `${prefix} W${nextWave}-${idx + 1}`,
+              color: boss ? '#991b1b' : sp.color,
+              scale: boss ? waveCfg.bossScale : created.scale,
+              battleTeam: 'enemy',
+              isBoss: boss,
+              isMainVehicle: false,
+              isSecondaryVehicle: false,
+            });
+            takenPts.push({ x: sp.x, z: sp.z });
+          }
+        });
+      };
 
-    const spawned: SceneObject[] = [];
-    if (rivalNeeded > 0) {
-      const spots = computeBattleSpawnPositions(heroNextPos, rivalNeeded, arenaLimit, {
-        palette: RIVAL_ROBLOX_COLORS,
-        minRadiusRatio: 0.36,
-        maxRadiusRatio: 0.92,
-        minSeparation: Math.max(24, arenaLimit * 0.28),
-        angleOffset: 0.4 + Math.random() * Math.PI * 2,
-        existingPoints: takenPts,
-      });
-      spots.forEach((sp, idx) => {
-        const gy = sampleTerrainHeight(terrain, sp.x, sp.z);
-        const created = createSceneObjectFromCatalog('roblox_avatar', { x: sp.x, y: gy, z: sp.z });
-        if (created) {
-          spawned.push({
-            ...created,
-            name: `Rival Roblox ${existingRivals.length + idx + 1}`,
-            color: sp.color,
-            isMainVehicle: false,
-            isSecondaryVehicle: false,
-          });
-          takenPts.push({ x: sp.x, z: sp.z });
-        }
-      });
-    }
-    if (monsterNeeded > 0) {
-      const spots = computeBattleSpawnPositions(heroNextPos, monsterNeeded, arenaLimit, {
-        palette: MONSTER_COLORS,
-        angleOffset: 1.75 + Math.random() * Math.PI * 2,
-        minRadiusRatio: 0.42,
-        maxRadiusRatio: 0.92,
-        minSeparation: Math.max(28, arenaLimit * 0.32),
-        existingPoints: takenPts,
-      });
-      spots.forEach((sp, idx) => {
-        const gy = sampleTerrainHeight(terrain, sp.x, sp.z);
-        const created = createSceneObjectFromCatalog('monster_titan', { x: sp.x, y: gy, z: sp.z });
-        if (created) {
-          spawned.push({
-            ...created,
-            name: `Monster Raksasa ${existingMonsters.length + idx + 1}`,
-            color: sp.color,
-            isMainVehicle: false,
-            isSecondaryVehicle: false,
-          });
-          takenPts.push({ x: sp.x, z: sp.z });
-        }
-      });
-    }
-    if (gankNeeded > 0) {
-      const spots = computeBattleSpawnPositions(heroNextPos, gankNeeded, arenaLimit, {
-        palette: GANK_MOTOR_COLORS,
-        angleOffset: 3.1 + Math.random() * Math.PI * 2,
-        minRadiusRatio: 0.38,
-        maxRadiusRatio: 0.92,
-        minSeparation: Math.max(24, arenaLimit * 0.28),
-        existingPoints: takenPts,
-      });
-      spots.forEach((sp, idx) => {
-        const gy = sampleTerrainHeight(terrain, sp.x, sp.z);
-        const created = createSceneObjectFromCatalog('gank_motor', { x: sp.x, y: gy, z: sp.z });
-        if (created) {
-          spawned.push({
-            ...created,
-            name: `Gank Motor ${existingGanks.length + idx + 1}`,
-            color: sp.color,
-            isMainVehicle: false,
-            isSecondaryVehicle: false,
-          });
-          takenPts.push({ x: sp.x, z: sp.z });
-        }
-      });
-    }
+      spawnBatch('roblox_avatar', waveCfg.rivals, RIVAL_ROBLOX_COLORS, 'Rival');
+      spawnBatch('gank_motor', waveCfg.ganks, GANK_MOTOR_COLORS, 'Gank');
+      spawnBatch('monster_titan', waveCfg.monsters, MONSTER_COLORS, 'Monster');
+      if (waveCfg.spawnBoss) spawnBatch('monster_titan', 1, ['#991b1b'], 'Boss', true);
 
-    setObjects((prev) => [
-      ...prev.map((o) => (updatesById.has(o.id) ? { ...o, position: updatesById.get(o.id)! } : o)),
-      ...spawned,
-    ]);
-    setSpelling((s) => ({ ...s, active: false }));
-    setSpellingHud(null);
-    setQuiz((q) => ({ ...q, active: false, targetObjectId: null }));
-    setBrush((b) => ({ ...b, tool: 'none' }));
-    setRunSettings((r) => ({ ...r, active: false, paused: false, drawingTrack: false, autoTraffic: true }));
-    setBattleSettings((b) => ({
-      ...b,
-      active: true,
-      activeZoneId: chosenZone.id,
-      activeZoneLabel: chosenZone.label,
-      zoneVersion: (b.zoneVersion ?? 0) + 1,
-    }));
-    viewportRef.current?.switchActiveVehicle(hero.id);
-    setMode('play');
-    showToast(`Mode Tempur di ${chosenZone.label}!`);
-  }, [audioEngine, objects, battleSettings, terrain, showToast]);
+      setObjects((prev) => [
+        ...prev.filter((o) => o.id === hero.id || o.battleTeam === 'hero' || (!o.isBoss && o.assetId !== 'roblox_avatar' && o.assetId !== 'gank_motor' && o.assetId !== 'monster_titan')),
+        ...waveSpawns,
+      ]);
+      setBattleSettings((b) => ({ ...b, waveNumber: nextWave }));
+    },
+    [objects, terrain, battleSettings.wideSpread],
+  );
 
   const handleShuffleBattleZone = useCallback(
     (zoneOverride?: BattleZoneId) => {
@@ -2016,12 +2277,14 @@ export default function App() {
       const chosenZone = resolveBattleZone(req, lastBattleZoneRef.current);
       lastBattleZoneRef.current = chosenZone.id;
       const arenaLimit = computeBattleArenaLimit(terrain.size, battleSettings.wideSpread);
-      const zoneAnchor = computeBattleZoneAnchor(chosenZone.id, arenaLimit, Date.now() * 0.0013);
+      const seed = Date.now() * 0.0013 + Math.random() * 9;
+      const zoneAnchor = computeBattleZoneAnchor(chosenZone.id, arenaLimit, seed);
       const heroNextPos = { x: zoneAnchor.x, y: sampleTerrainHeight(terrain, zoneAnchor.x, zoneAnchor.z), z: zoneAnchor.z };
       const updatesById = new Map<string, { x: number; y: number; z: number }>();
       updatesById.set(hero.id, heroNextPos);
 
-      const others = objects.filter(
+      const baseObjects = objects.filter((o) => !o.isBattleProp);
+      const others = baseObjects.filter(
         (o) =>
           o.visible &&
           o.id !== hero.id &&
@@ -2042,9 +2305,13 @@ export default function App() {
           }
         });
       }
-      setObjects((prev) =>
-        prev.map((o) => (updatesById.has(o.id) ? { ...o, position: updatesById.get(o.id)! } : o)),
-      );
+      const freshProps = battleSettings.spawnCoverProps !== false
+        ? buildArenaCoverObjects(zoneAnchor, arenaLimit, seed)
+        : [];
+      setObjects([
+        ...baseObjects.map((o) => (updatesById.has(o.id) ? { ...o, position: updatesById.get(o.id)! } : o)),
+        ...freshProps,
+      ]);
       setBattleSettings((b) => ({
         ...b,
         arenaZone: zoneOverride ? zoneOverride : b.arenaZone,
@@ -2052,16 +2319,16 @@ export default function App() {
         activeZoneLabel: chosenZone.label,
         zoneVersion: (b.zoneVersion ?? 0) + 1,
       }));
-      showToast(`Pindah zona: ${chosenZone.label}`);
     },
-    [objects, battleSettings.arenaZone, battleSettings.wideSpread, terrain, showToast],
+    [objects, battleSettings.arenaZone, battleSettings.wideSpread, battleSettings.spawnCoverProps, terrain, buildArenaCoverObjects, showToast],
   );
 
   const handleStopBattle = useCallback(() => {
     setBattleSettings((b) => ({ ...b, active: false }));
     setBattleHud(null);
-    showToast('Mode Tempur dihentikan.');
-  }, [showToast]);
+    setHeroHitMarker(null);
+    setObjects((prev) => prev.filter((o) => !o.isBattleProp && !o.isBoss));
+  }, []);
 
   const handleChangeWeaponForObject = useCallback(
     (objectId: string, weaponId: string) => {
@@ -2500,6 +2767,8 @@ export default function App() {
         }
         battleSettings={battleSettings}
         onBattleHud={setBattleHud}
+        onHeroHitMarker={triggerHeroHitMarker}
+        onWaveCleared={handleWaveCleared}
       />
 
       {/* Optional Tilt-Shift Miniature Vignette Overlay */}
@@ -2537,10 +2806,17 @@ export default function App() {
           <SniperScopeOverlay
             state={{
               ...battleHud,
-              sniperActive: Boolean(battleSettings.sniperMode || battleSettings.cameraPreset === 'sniper'),
-              cameraPreset: battleSettings.cameraPreset,
+              sniperActive: Boolean(
+                battleSettings.autoDirector
+                  ? battleHud.cameraPreset === 'sniper'
+                  : battleSettings.sniperMode || battleSettings.cameraPreset === 'sniper',
+              ),
+              cameraPreset: battleSettings.autoDirector
+                ? battleHud.cameraPreset
+                : battleSettings.cameraPreset,
             }}
           />
+          <HitMarkerOverlay hit={heroHitMarker} />
         </>
       )}
 
@@ -2873,6 +3149,7 @@ export default function App() {
           onSpawnMonster={handleSpawnMonster}
           onSpawnGank={handleSpawnGankMotor}
           onShuffleZone={handleShuffleBattleZone}
+          onOneClickShort={handleOneClickShort}
         />
       )}
 

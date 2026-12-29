@@ -1,7 +1,25 @@
-import type { SceneObject, Vec3 } from './types.ts';
+import type { SceneObject, TimeOfDay, Vec3 } from './types.ts';
 import type { WeaponArchetype } from './weapons.ts';
+import type { SceneThemeEffect } from './studioPro.ts';
 
 export type BattleCameraPreset = 'wide' | 'top' | 'follow' | 'sniper';
+export type BattleDirectorAngle = 'wide' | 'follow' | 'sniper' | 'closeup';
+export type BattleDirectorPhase = 'focus' | 'discover';
+export type BattleMode = 'ffa' | 'team' | 'boss';
+
+export const BATTLE_FOCUS_MIN_SEC = 5;
+export const BATTLE_FOCUS_MAX_SEC = 12;
+export const BATTLE_DISCOVER_MIN_SEC = 2;
+export const BATTLE_DISCOVER_MAX_SEC = 4;
+
+export interface BattleDirectorState {
+  phase: BattleDirectorPhase;
+  angle: BattleDirectorAngle;
+  phaseEndsAt: number;
+  lastCutAt: number;
+  durationSec: number;
+  orbitDir: 1 | -1;
+}
 
 export type ConcreteBattleZoneId =
   | 'center'
@@ -55,6 +73,12 @@ export interface BattleSettings {
   monsterCount: number;
   gankCount: number;
   fireRateMult: number;
+  battleMode?: BattleMode;
+  autoDirector?: boolean;
+  waveMode?: boolean;
+  waveNumber?: number;
+  killCamSlowMo?: boolean;
+  spawnCoverProps?: boolean;
 }
 
 export const DEFAULT_BATTLE_SETTINGS: BattleSettings = {
@@ -72,6 +96,12 @@ export const DEFAULT_BATTLE_SETTINGS: BattleSettings = {
   monsterCount: 2,
   gankCount: 3,
   fireRateMult: 1.0,
+  battleMode: 'ffa',
+  autoDirector: false,
+  waveMode: false,
+  waveNumber: 1,
+  killCamSlowMo: true,
+  spawnCoverProps: true,
 };
 
 export interface BattleHudState {
@@ -92,6 +122,9 @@ export interface BattleHudState {
   sniperDistanceM: number | null;
   cameraPreset: BattleCameraPreset;
   zoneLabel?: string;
+  battleMode?: BattleMode;
+  waveNumber?: number;
+  autoDirector?: boolean;
 }
 
 export type BattleMoveMode = 'chase' | 'roam_fire' | 'retreat_fire';
@@ -120,6 +153,8 @@ export interface BattleTargetCandidate {
   z: number;
   alive: boolean;
   isMainHero: boolean;
+  battleTeam?: 'hero' | 'enemy';
+  isBoss?: boolean;
 }
 
 export interface BattleMoveResult {
@@ -170,9 +205,24 @@ export const GANK_MOTOR_COLORS = [
 export const BATTLE_HERO_MAX_HP_SCALE = 30;
 export const BATTLE_HERO_DAMAGE_MULT = 30;
 export const BATTLE_MONSTER_MAX_HP_SCALE = 1.9;
+export const BATTLE_BOSS_MAX_HP_SCALE = 7.2;
+export const BATTLE_BOSS_SCALE = 1.6;
 export const BATTLE_GANK_MAX_HP_SCALE = 1.15;
 export const BATTLE_RIVAL_RESPAWN_SEC = 3.8;
 export const BATTLE_HERO_RESPAWN_SEC = 1.8;
+export const BATTLE_BARREL_BLAST_RADIUS = 13.5;
+
+export const HERO_SHORT_WEAPONS: readonly WeaponArchetype[] = [
+  'sniper_rail',
+  'bazoka_blok',
+  'heat_missile',
+  'laser_beam',
+  'twin_plasma',
+  'dual_mg',
+  'air_rocket',
+];
+
+export const ALLY_ROBLOX_COLORS = ['#0ea5e9', '#10b981', '#22d3ee', '#34d399'];
 
 export function isRobloxCharacter(obj: Pick<SceneObject, 'assetId'> | null | undefined): boolean {
   return obj?.assetId === 'roblox_avatar';
@@ -348,12 +398,46 @@ export function pickBattleTarget(
   arenaLimit = 106,
   preferNearest = false,
 ): BattleTargetCandidate | null {
+  const mode: BattleMode = settings.battleMode ?? 'ffa';
+  const selfTeam = self.isMainHero ? 'hero' : (self.battleTeam ?? (mode === 'team' ? 'enemy' : undefined));
+
   const pool = candidates.filter((c) => {
     if (c.id === self.id || !c.alive) return false;
     const isRoblox = c.assetId === 'roblox_avatar';
     const isMonster = c.assetId === 'monster_titan';
     const isGank = c.assetId === 'gank_motor';
     const isVeh = (c.interaction === 'vehicle' || c.interaction === 'aircraft') && !isGank;
+
+    if (mode === 'team') {
+      const cTeam = c.isMainHero ? 'hero' : c.battleTeam;
+      // Zero friendly fire in Team War
+      if (selfTeam && cTeam && selfTeam === cTeam) return false;
+      if (selfTeam === 'hero') {
+        if (isMonster) return true;
+        if (isGank) return true;
+        if (isRoblox && cTeam !== 'hero') return true;
+        if (isVeh && settings.targetCars) return true;
+        return false;
+      }
+      if (!settings.mutualFire) return false;
+      if (cTeam === 'hero') return true;
+      if (isVeh && settings.targetCars) return true;
+      return false;
+    }
+
+    if (mode === 'boss') {
+      if (self.isMainHero) {
+        if (c.isBoss) return true;
+        if (isMonster && settings.targetMonsters) return true;
+        if (isGank && settings.targetGanks) return true;
+        if (isRoblox && settings.targetRoblox) return true;
+        if (isVeh && settings.targetCars) return true;
+        return false;
+      }
+      if (!settings.mutualFire) return false;
+      if (self.isBoss) return c.isMainHero || (isVeh && settings.targetCars);
+      return c.isMainHero || (isVeh && settings.targetCars);
+    }
 
     if (!self.isMainHero) {
       if (!settings.mutualFire) return false;
@@ -373,6 +457,12 @@ export function pickBattleTarget(
   });
 
   if (pool.length === 0) return null;
+
+  // In Boss duel, hero prioritizes live boss immediately
+  if (mode === 'boss' && self.isMainHero) {
+    const boss = pool.find((c) => c.isBoss);
+    if (boss) return boss;
+  }
 
   const lockRange = preferNearest ? Math.max(180, arenaLimit * 1.9) : Math.max(58, arenaLimit * 0.92);
   if (currentTargetId) {
@@ -405,9 +495,11 @@ export function pickBattleTarget(
     const dist = Math.hypot(c.x - self.x, c.z - self.z);
     const pseudoRand = Math.sin((seed + i * 7.13 + hashBattleId(c.id)) * 1.618) * 0.5 + 0.5;
     let priorityBonus = 0;
-    if (!self.isMainHero && c.isMainHero) {
+    if (c.isBoss) {
+      priorityBonus = 28;
+    } else if (!self.isMainHero && c.isMainHero) {
       // Keep mild attraction so squads don't all dogpile onto the hero in one single spot
-      priorityBonus = 6;
+      priorityBonus = mode === 'team' ? 18 : 6;
     } else if (c.assetId === 'monster_titan' && self.assetId !== 'monster_titan') {
       priorityBonus = 13;
     } else if (c.assetId === 'gank_motor' && self.assetId !== 'gank_motor') {
@@ -461,18 +553,18 @@ export function computeShortsFocusCamera(
     const fwdX = -Math.sin(heroYaw);
     const fwdZ = -Math.cos(heroYaw);
     return {
-      camPos: { x: heroPos.x - fwdX * 16.5, y: heroPos.y + 6.2, z: heroPos.z - fwdZ * 16.5 },
+      camPos: { x: heroPos.x - fwdX * 11.5, y: heroPos.y + 4.4, z: heroPos.z - fwdZ * 11.5 },
       lookAt,
-      fov: 52,
+      fov: 48,
     };
   }
-  // 'wide' in 9:16 Shorts: centered right on hero with elevated panoramic perspective
-  const wideDist = Math.max(42, safeMap * 0.21);
-  const wideH = Math.max(30, safeMap * 0.145);
+  // 'wide' (Auto Discover) in 9:16 Shorts: sweeping mid-range drone shot keeping hero dead-center & large enough to read
+  const wideDist = Math.max(24, safeMap * 0.12);
+  const wideH = Math.max(15, safeMap * 0.075);
   return {
     camPos: {
       x: heroPos.x + Math.sin(azimuthRad) * wideDist,
-      y: Math.max(wideH, heroPos.y + wideH * 0.85),
+      y: Math.max(wideH, heroPos.y + wideH * 0.8),
       z: heroPos.z + Math.cos(azimuthRad) * wideDist,
     },
     lookAt,
@@ -634,3 +726,247 @@ export function computeAimPitch(
   const pitch = Math.atan2(leadY, horizDist);
   return Math.max(-0.55, Math.min(0.65, pitch));
 }
+
+function seededUnit(seed: number): number {
+  const v = Math.sin(seed * 12.9898 + 78.233) * 43758.5453;
+  return v - Math.floor(v);
+}
+
+/**
+ * Pick a randomized duration for Auto-Director phases:
+ * - 'focus': random 5–12 seconds (min 5s on hero / sniper / closeup action)
+ * - 'discover': random 2–4 seconds (snappy sweeping arena reveal)
+ */
+export function pickDirectorPhaseDuration(phase: BattleDirectorPhase, seed: number): number {
+  const r = seededUnit(seed);
+  if (phase === 'focus') {
+    return BATTLE_FOCUS_MIN_SEC + r * (BATTLE_FOCUS_MAX_SEC - BATTLE_FOCUS_MIN_SEC);
+  }
+  return BATTLE_DISCOVER_MIN_SEC + r * (BATTLE_DISCOVER_MAX_SEC - BATTLE_DISCOVER_MIN_SEC);
+}
+
+/**
+ * Advance the dynamic randomized Auto-Director state machine:
+ * - Alternates between Focus (5–12s random: sniper / follow / closeup) and Auto Discover (2–4s random: sweeping wide)
+ * - Cuts briefly to dramatic closeup right after a hero KO
+ */
+export function stepAutoDirectorState(
+  prev: BattleDirectorState | null,
+  nowSec: number,
+  lastKoAgoSec = 999,
+  hasTarget = true,
+  seed = nowSec,
+): BattleDirectorState {
+  if (!prev) {
+    const startDur = pickDirectorPhaseDuration('focus', seed + 1.7);
+    const startAngle: BattleDirectorAngle =
+      hasTarget && seededUnit(seed + 4.3) > 0.45 ? 'sniper' : 'follow';
+    return {
+      phase: 'focus',
+      angle: startAngle,
+      phaseEndsAt: nowSec + startDur,
+      lastCutAt: nowSec,
+      durationSec: startDur,
+      orbitDir: seededUnit(seed + 9.1) > 0.5 ? 1 : -1,
+    };
+  }
+
+  // Dramatic brief closeup cut right after a KO
+  if (lastKoAgoSec >= 0 && lastKoAgoSec < 1.35) {
+    return {
+      ...prev,
+      angle: 'closeup',
+    };
+  }
+
+  // Stay in current phase until randomized timer expires
+  if (nowSec < prev.phaseEndsAt) {
+    // Restore active phase angle once KO closeup expires
+    if (prev.angle === 'closeup') {
+      const restored: BattleDirectorAngle =
+        prev.phase === 'discover'
+          ? 'wide'
+          : hasTarget && seededUnit(seed + 2.9) > 0.5
+            ? 'sniper'
+            : 'follow';
+      return { ...prev, angle: restored };
+    }
+    return prev;
+  }
+
+  // Flip Focus (5–12s) <-> Auto Discover (2–4s)
+  const nextPhase: BattleDirectorPhase = prev.phase === 'focus' ? 'discover' : 'focus';
+  const nextDur = pickDirectorPhaseDuration(nextPhase, seed + 13.7);
+  let nextAngle: BattleDirectorAngle;
+  if (nextPhase === 'discover') {
+    nextAngle = 'wide';
+  } else {
+    const roll = seededUnit(seed + 21.3);
+    nextAngle = hasTarget && roll > 0.48 ? 'sniper' : 'follow';
+  }
+  return {
+    phase: nextPhase,
+    angle: nextAngle,
+    phaseEndsAt: nowSec + nextDur,
+    lastCutAt: nowSec,
+    durationSec: nextDur,
+    orbitDir: seededUnit(seed + 31.7) > 0.5 ? 1 : -1,
+  };
+}
+
+/** Convenience wrapper returning the active angle for a given timestamp */
+export function pickAutoDirectorPreset(
+  elapsedSec: number,
+  _cycleSec = 4.2,
+  lastKoAgoSec = 999,
+  hasTarget = true,
+): BattleDirectorAngle {
+  if (lastKoAgoSec >= 0 && lastKoAgoSec < 1.35) {
+    return 'closeup';
+  }
+  // Simulate deterministic alternating focus(5-12s) / discover(2-4s) timeline
+  let t = 0;
+  let stepIdx = 0;
+  let state: BattleDirectorState | null = null;
+  while (stepIdx < 64) {
+    state = stepAutoDirectorState(state, t, 999, hasTarget, stepIdx * 7.31 + 1.9);
+    if (elapsedSec < state.phaseEndsAt) return state.angle;
+    t = state.phaseEndsAt;
+    stepIdx += 1;
+  }
+  return state?.angle ?? 'follow';
+}
+
+export interface WaveConfig {
+  wave: number;
+  rivals: number;
+  ganks: number;
+  monsters: number;
+  spawnBoss: boolean;
+  bossScale: number;
+  bossHpScale: number;
+}
+
+/** Escalating Wave config: Wave 1 (Rivals) -> Wave 2 (+ Gank & Monster) -> Wave 3 (Boss Monster) */
+export function computeWaveConfig(waveNum: number): WaveConfig {
+  const safeWave = Math.max(1, Math.floor(waveNum));
+  const tier = ((safeWave - 1) % 3) + 1;
+  const loopBonus = Math.floor((safeWave - 1) / 3);
+  if (tier === 1) {
+    return {
+      wave: safeWave,
+      rivals: Math.min(8, 4 + loopBonus),
+      ganks: loopBonus > 0 ? Math.min(4, loopBonus) : 0,
+      monsters: 0,
+      spawnBoss: false,
+      bossScale: BATTLE_BOSS_SCALE,
+      bossHpScale: BATTLE_BOSS_MAX_HP_SCALE,
+    };
+  }
+  if (tier === 2) {
+    return {
+      wave: safeWave,
+      rivals: Math.min(6, 2 + loopBonus),
+      ganks: Math.min(6, 4 + loopBonus),
+      monsters: Math.min(3, 1 + loopBonus),
+      spawnBoss: false,
+      bossScale: BATTLE_BOSS_SCALE,
+      bossHpScale: BATTLE_BOSS_MAX_HP_SCALE,
+    };
+  }
+  return {
+    wave: safeWave,
+    rivals: Math.min(4, 1 + loopBonus),
+    ganks: Math.min(4, 2 + loopBonus),
+    monsters: 0,
+    spawnBoss: true,
+    bossScale: BATTLE_BOSS_SCALE + Math.min(0.4, loopBonus * 0.12),
+    bossHpScale: BATTLE_BOSS_MAX_HP_SCALE + loopBonus * 1.4,
+  };
+}
+
+export interface ArenaCoverPropSpec {
+  kind: 'barrier' | 'barrel';
+  x: number;
+  z: number;
+  rotationY: number;
+}
+
+/** Deterministic tactical cover barricades & explosive red barrels around the active battle zone */
+export function computeArenaCoverLayout(
+  anchor: { x: number; z: number },
+  arenaLimit: number,
+  seed = 1,
+): ArenaCoverPropSpec[] {
+  const safeLim = Math.max(28, arenaLimit - 8);
+  const clamp = (v: number) => Math.max(-safeLim, Math.min(safeLim, v));
+  const out: ArenaCoverPropSpec[] = [];
+  const baseAngle = ((Math.sin(seed * 19.73) * 43758.5453) % 1) * Math.PI * 2;
+
+  // 4 concrete cover barricades spaced clearly outside hero spawn
+  for (let i = 0; i < 4; i++) {
+    const a = baseAngle + (i / 4) * Math.PI * 2;
+    const r = 16 + (i % 2) * 8;
+    const x = clamp(anchor.x + Math.cos(a) * r);
+    const z = clamp(anchor.z + Math.sin(a) * r);
+    out.push({ kind: 'barrier', x, z, rotationY: -a + Math.PI / 2 });
+  }
+
+  // 6 explosive red barrels arranged in juicy pairs/arcs for chain detonations
+  for (let i = 0; i < 6; i++) {
+    const a = baseAngle + 0.42 + (i / 6) * Math.PI * 2;
+    const r = i % 2 === 0 ? 19 : 29;
+    const x = clamp(anchor.x + Math.cos(a) * r);
+    const z = clamp(anchor.z + Math.sin(a) * r);
+    out.push({ kind: 'barrel', x, z, rotationY: 0 });
+  }
+  return out;
+}
+
+/** Find nearby barrels/targets caught in an explosive barrel's chain-detonation radius */
+export function findChainExplosionTargets<T extends { id: string; x: number; y: number; z: number }>(
+  origin: Vec3,
+  candidates: readonly T[],
+  radius = BATTLE_BARREL_BLAST_RADIUS,
+  excludeId?: string,
+): T[] {
+  const r2 = radius * radius;
+  return candidates.filter((c) => {
+    if (excludeId && c.id === excludeId) return false;
+    const dx = c.x - origin.x;
+    const dy = c.y - origin.y;
+    const dz = c.z - origin.z;
+    return dx * dx + dy * dy + dz * dz <= r2;
+  });
+}
+
+export interface OneClickShortConfig {
+  zone: BattleZoneDef;
+  timeOfDay: TimeOfDay;
+  weatherEffect: SceneThemeEffect;
+  heroWeaponId: WeaponArchetype;
+  battleMode: BattleMode;
+}
+
+/** One-click Shorts preset generator: non-repeating zone, mood lighting, weather, and hero weapon */
+export function buildOneClickShortConfig(
+  seed: number,
+  excludeZoneId?: ConcreteBattleZoneId | null,
+): OneClickShortConfig {
+  const pick = (offset: number, len: number) => {
+    const v = Math.abs(Math.sin((seed + offset) * 53.719) * 43758.5453) % 1;
+    return Math.floor(v * len) % len;
+  };
+  const zone = resolveBattleZone('random', excludeZoneId, seed);
+  const tods: TimeOfDay[] = ['siang', 'sore', 'senja', 'malam'];
+  const effects: SceneThemeEffect[] = ['none', 'storm', 'neon_party', 'rainbow_rain', 'snow'];
+  const modes: BattleMode[] = ['ffa', 'team', 'boss'];
+  return {
+    zone,
+    timeOfDay: tods[pick(3.1, tods.length)],
+    weatherEffect: effects[pick(7.9, effects.length)],
+    heroWeaponId: HERO_SHORT_WEAPONS[pick(11.4, HERO_SHORT_WEAPONS.length)],
+    battleMode: modes[pick(17.2, modes.length)],
+  };
+}
+

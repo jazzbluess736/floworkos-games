@@ -1,8 +1,9 @@
-import { Crosshair, Map, Maximize2, Play, Plus, Shuffle, Square, Swords, User, MapPin } from 'lucide-react';
+import { Clapperboard, Crosshair, Map, Maximize2, Play, Plus, Shuffle, Square, Swords, User, MapPin, Zap } from 'lucide-react';
 import {
   BATTLE_ZONES,
   type BattleCameraPreset,
   type BattleHudState,
+  type BattleMode,
   type BattleSettings,
   type BattleZoneId,
 } from '../sim/battle.ts';
@@ -21,7 +22,14 @@ interface BattleControlsProps {
   onSpawnMonster?: () => void;
   onSpawnGank?: () => void;
   onShuffleZone?: (zoneOverride?: BattleZoneId) => void;
+  onOneClickShort?: () => void;
 }
+
+const BATTLE_MODES: Array<{ id: BattleMode; label: string; title: string }> = [
+  { id: 'ffa', label: 'FFA', title: 'Free-for-All: semua saling serang' },
+  { id: 'team', label: 'Team', title: 'Team War: Hero + sekutu vs Monster & Gank' },
+  { id: 'boss', label: 'Boss', title: '1 vs Boss: duel melawan Boss Monster Raksasa' },
+];
 
 const CAMERA_PRESETS: Array<{ id: BattleCameraPreset; label: string; title: string }> = [
   { id: 'wide', label: 'Luas', title: 'Kamera panorama luas di zona pertempuran' },
@@ -48,8 +56,10 @@ export function BattleControls({
   onSpawnMonster,
   onSpawnGank,
   onShuffleZone,
+  onOneClickShort,
 }: BattleControlsProps) {
   const activeCam: BattleCameraPreset = battle.cameraPreset ?? 'wide';
+  const activeMode: BattleMode = battle.battleMode ?? 'ffa';
 
   return (
     <div className="pt-2 mt-2 border-t border-slate-600/35 space-y-1.5">
@@ -116,6 +126,90 @@ export function BattleControls({
                 <span>Acak</span>
               </button>
             )}
+          </div>
+
+          {/* 1-Klik Rekam Short Preset Button */}
+          {onOneClickShort && (
+            <button
+              type="button"
+              onClick={onOneClickShort}
+              title="Acak zona, cuaca, waktu & senjata + 9:16 bersih + Auto-Kamera + Wave + Kill-Cam"
+              className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded bg-gradient-to-r from-amber-500 to-rose-500 hover:from-amber-400 hover:to-rose-400 text-slate-950 text-[10px] font-black uppercase tracking-wide cursor-pointer shadow-sm transition-all"
+            >
+              <Zap className="w-3 h-3 fill-current" />
+              <span>1-Klik Short</span>
+            </button>
+          )}
+
+          {/* Mode Duel selector: FFA / Team War / 1 vs Boss */}
+          <div className="grid grid-cols-3 gap-1">
+            {BATTLE_MODES.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                title={m.title}
+                onClick={() => onUpdate({ battleMode: m.id })}
+                className={`py-1 rounded text-[9px] font-bold cursor-pointer transition-colors border ${
+                  activeMode === m.id
+                    ? 'bg-amber-500/30 border-amber-400/75 text-amber-100'
+                    : 'bg-slate-900/80 border-slate-700/60 text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Shorts v2 cinematic & arena feature toggles */}
+          <div className="grid grid-cols-4 gap-1">
+            <label
+              className="flex items-center justify-center gap-0.5 py-1 px-0.5 rounded bg-slate-900/80 border border-violet-500/35 text-[8.5px] font-bold text-violet-200 cursor-pointer"
+              title="Auto-Director acak: Fokus 5–12 detik / Auto Discover 2–4 detik"
+            >
+              <input
+                type="checkbox"
+                checked={Boolean(battle.autoDirector)}
+                onChange={(e) => onUpdate({ autoDirector: e.target.checked })}
+                className="accent-violet-400 w-2.5 h-2.5 cursor-pointer"
+              />
+              <span>Cam</span>
+            </label>
+            <label
+              className="flex items-center justify-center gap-0.5 py-1 px-0.5 rounded bg-slate-900/80 border border-cyan-500/35 text-[8.5px] font-bold text-cyan-200 cursor-pointer"
+              title="Gelombang Musuh (Wave 1 -> 2 -> Boss)"
+            >
+              <input
+                type="checkbox"
+                checked={Boolean(battle.waveMode)}
+                onChange={(e) => onUpdate({ waveMode: e.target.checked, waveNumber: 1 })}
+                className="accent-cyan-400 w-2.5 h-2.5 cursor-pointer"
+              />
+              <span>Wave</span>
+            </label>
+            <label
+              className="flex items-center justify-center gap-0.5 py-1 px-0.5 rounded bg-slate-900/80 border border-rose-500/35 text-[8.5px] font-bold text-rose-200 cursor-pointer"
+              title="Slow-Mo Kill-Cam saat KO dramatis"
+            >
+              <input
+                type="checkbox"
+                checked={battle.killCamSlowMo !== false}
+                onChange={(e) => onUpdate({ killCamSlowMo: e.target.checked })}
+                className="accent-rose-400 w-2.5 h-2.5 cursor-pointer"
+              />
+              <span>Slow</span>
+            </label>
+            <label
+              className="flex items-center justify-center gap-0.5 py-1 px-0.5 rounded bg-slate-900/80 border border-orange-500/35 text-[8.5px] font-bold text-orange-200 cursor-pointer"
+              title="Barikade cover & tong merah peledak berantai"
+            >
+              <input
+                type="checkbox"
+                checked={battle.spawnCoverProps !== false}
+                onChange={(e) => onUpdate({ spawnCoverProps: e.target.checked })}
+                className="accent-orange-400 w-2.5 h-2.5 cursor-pointer"
+              />
+              <span>Tong</span>
+            </label>
           </div>
 
           <div className="grid grid-cols-3 gap-1">
@@ -350,6 +444,18 @@ export function BattleMiniControls({
       </button>
       <button
         type="button"
+        aria-label="AutoCam"
+        onClick={() => onUpdateBattle({ autoDirector: !state.autoDirector })}
+        className={`p-1.5 rounded-lg cursor-pointer transition-colors ${
+          state.autoDirector
+            ? 'bg-violet-500 text-white border border-violet-300'
+            : 'text-violet-200 hover:bg-violet-500/20 border border-transparent'
+        }`}
+      >
+        <Clapperboard className="w-3.5 h-3.5" />
+      </button>
+      <button
+        type="button"
         aria-label="Shuffle"
         onClick={onShuffleZone}
         className="p-1.5 rounded-lg text-emerald-200 hover:bg-emerald-500/25 border border-transparent cursor-pointer transition-colors"
@@ -412,3 +518,36 @@ export function SniperScopeOverlay({ state }: { state: BattleHudState }) {
     </div>
   );
 }
+
+/**
+ * Pure geometric Hit-Marker X-flash (ZERO text) shown briefly when hero lands a hit or KO.
+ */
+export function HitMarkerOverlay({ hit }: { hit: { kind: 'hit' | 'kill'; seq: number } | null }) {
+  if (!hit) return null;
+  const isKill = hit.kind === 'kill';
+  const stroke = isKill ? '#fb7185' : '#fef08a';
+  const glow = isKill ? 'drop-shadow(0 0 8px rgba(244,63,94,0.95))' : 'drop-shadow(0 0 5px rgba(250,204,21,0.85))';
+  return (
+    <div
+      key={hit.seq}
+      className="fixed inset-0 z-35 pointer-events-none flex items-center justify-center"
+      aria-hidden="true"
+    >
+      <svg
+        width={isKill ? 64 : 44}
+        height={isKill ? 64 : 44}
+        viewBox="0 0 64 64"
+        style={{ filter: glow }}
+      >
+        <line x1="12" y1="12" x2="24" y2="24" stroke={stroke} strokeWidth={isKill ? 4.5 : 3.2} strokeLinecap="round" />
+        <line x1="52" y1="12" x2="40" y2="24" stroke={stroke} strokeWidth={isKill ? 4.5 : 3.2} strokeLinecap="round" />
+        <line x1="12" y1="52" x2="24" y2="40" stroke={stroke} strokeWidth={isKill ? 4.5 : 3.2} strokeLinecap="round" />
+        <line x1="52" y1="52" x2="40" y2="40" stroke={stroke} strokeWidth={isKill ? 4.5 : 3.2} strokeLinecap="round" />
+        {isKill && (
+          <circle cx="32" cy="32" r="24" fill="none" stroke="#f43f5e" strokeWidth="2" strokeOpacity="0.65" />
+        )}
+      </svg>
+    </div>
+  );
+}
+

@@ -138,6 +138,8 @@ import {
   type WeaponSpec,
 } from '../sim/weapons.ts';
 import {
+  BATTLE_BARREL_BLAST_RADIUS,
+  BATTLE_BOSS_MAX_HP_SCALE,
   BATTLE_GANK_MAX_HP_SCALE,
   BATTLE_HERO_DAMAGE_MULT,
   BATTLE_HERO_RESPAWN_SEC,
@@ -149,6 +151,7 @@ import {
   computeBattleMovement,
   computeShortsFocusCamera,
   computeSniperAimPoint,
+  findChainExplosionTargets,
   isBattleCombatant,
   isGankMotorAsset,
   isMonsterAsset,
@@ -156,7 +159,11 @@ import {
   pickBattleTarget,
   pickRandomPatrolPoint,
   pickRivalWeaponId,
+  stepAutoDirectorState,
   type BattleAgentState,
+  type BattleCameraPreset,
+  type BattleDirectorAngle,
+  type BattleDirectorState,
   type BattleHudState,
   type BattleMoveMode,
   type BattleSettings,
@@ -283,6 +290,8 @@ export interface SimulatorViewportProps {
   quizBanner?: { prompt: string; targetLabel: string; targetColor: string; score: number } | null;
   battleSettings?: BattleSettings;
   onBattleHud?: (state: BattleHudState | null) => void;
+  onHeroHitMarker?: (kind: 'hit' | 'kill') => void;
+  onWaveCleared?: (waveNumber: number) => void;
 }
 
 const PAINT_COLORS = [
@@ -1544,6 +1553,16 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
       let battleHeroHiddenForSniperId: string | null = null;
       let battleLockedTargetId: string | null = null;
       let battlePrevSniperTargetId: string | null = null;
+      let battleDirectorStartAt = 0;
+      let battleDirectorState: BattleDirectorState | null = null;
+      let battleLastKoAt = -999;
+      let battleLastHitMarkerAt = -999;
+      let battleWaveStartAt = 0;
+      let battleWaveClearedPending = false;
+      let battleLastWaveNumber = 1;
+      let battleActiveDirectorAngle: BattleDirectorAngle = 'wide';
+      let battleEffectiveCamPreset: BattleCameraPreset = 'wide';
+      const detonatedBarrelIds = new Set<string>();
       const sniperSightGeo = new THREE.BufferGeometry().setFromPoints([
         new THREE.Vector3(),
         new THREE.Vector3(0, 1, 0),
@@ -4828,6 +4847,16 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
           battleLastCamPreset = '';
           battleLastZoneKey = '';
           battleZoneCamAngle = (Math.random() - 0.5) * 2.2;
+          battleDirectorStartAt = clockElapsed;
+          battleDirectorState = null;
+          battleLastKoAt = -999;
+          battleWaveStartAt = clockElapsed;
+          battleWaveClearedPending = false;
+          battleLastWaveNumber = battleCfg?.waveNumber ?? 1;
+          battleActiveDirectorAngle =
+            battleCfg?.cameraPreset === 'top' ? 'wide' : (battleCfg?.cameraPreset ?? 'wide');
+          battleEffectiveCamPreset = battleCfg?.cameraPreset ?? 'wide';
+          detonatedBarrelIds.clear();
         }
         if (!battleActiveNow && battleWasActive) {
           battleCamInit = false;
@@ -4875,9 +4904,36 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
             activeControlId = heroPair[0];
           }
           const heroDefaultSpec = heroPair ? getWeaponForObject(heroPair[1].meta) : null;
+          if ((battleCfg.waveNumber ?? 1) !== battleLastWaveNumber) {
+            battleLastWaveNumber = battleCfg.waveNumber ?? 1;
+            battleWaveStartAt = clockElapsed;
+            battleWaveClearedPending = false;
+          }
+          // Randomized Auto-Director: Focus (5–12s random: sniper / follow / KO closeup) <-> Auto Discover (2–4s random: sweeping wide)
+          const manualTopOverride = cur.cameraMode === 'top' || battleCfg.cameraPreset === 'top';
+          if (battleCfg.autoDirector && !manualTopOverride) {
+            const hasPrevTarget = Boolean(battleLockedTargetId || battleAgentMap.get(heroId ?? '')?.targetId);
+            battleDirectorState = stepAutoDirectorState(
+              battleDirectorState,
+              clockElapsed - battleDirectorStartAt,
+              clockElapsed - battleLastKoAt,
+              hasPrevTarget,
+              clockElapsed * 1.37 + Math.random() * 100,
+            );
+            battleActiveDirectorAngle = battleDirectorState.angle;
+            battleEffectiveCamPreset = battleActiveDirectorAngle === 'closeup' ? 'follow' : battleActiveDirectorAngle;
+            if (battleDirectorState.phase === 'discover') {
+              battleZoneCamAngle += dt * 0.62 * battleDirectorState.orbitDir;
+            }
+          } else {
+            battleDirectorState = null;
+            const baseCam: BattleCameraPreset = cur.cameraMode === 'top' ? 'top' : (battleCfg.cameraPreset ?? 'wide');
+            battleEffectiveCamPreset = baseCam;
+            battleActiveDirectorAngle = baseCam === 'top' ? 'wide' : baseCam;
+          }
           const heroSniperActive = Boolean(
             battleCfg.sniperMode ||
-              battleCfg.cameraPreset === 'sniper' ||
+              battleEffectiveCamPreset === 'sniper' ||
               heroDefaultSpec?.weaponId === 'sniper_rail',
           );
 
@@ -4888,6 +4944,9 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
             battleLastZoneKey = curZoneKey;
             battleZoneCamAngle = ((battleCfg.zoneVersion ?? 1) * 1.9 + (heroPair?.[1].meta.position.x ?? 0) * 0.04) % (Math.PI * 2);
             battleCamInit = false;
+            battleWaveStartAt = clockElapsed;
+            battleWaveClearedPending = false;
+            detonatedBarrelIds.clear();
             if (isRelocate && battleCfg.activeZoneLabel) {
               battleStats.lastEvent = `ZONA: ${battleCfg.activeZoneLabel.toUpperCase()}`;
             }
@@ -4913,11 +4972,39 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
             }
           }
 
-          const recordBattleKo = (targetMeta: SceneObject, targetId: string, shooterId: string, shooterName: string) => {
+          const emitHitMarker = (kind: 'hit' | 'kill') => {
+            if (kind === 'kill' || clockElapsed - battleLastHitMarkerAt >= 0.09) {
+              battleLastHitMarkerAt = clockElapsed;
+              cur.onHeroHitMarker?.(kind);
+            }
+          };
+
+          const recordBattleKo = (
+            targetMeta: SceneObject,
+            targetId: string,
+            shooterId: string,
+            shooterName: string,
+            koPos?: THREE.Vector3,
+            wasSniperShot = false,
+          ) => {
             if (targetId === heroId) {
               battleStats.deaths += 1;
               battleStats.lastEvent = `${shooterName} KO KAMU!`;
               return;
+            }
+            const heroScored = shooterId === heroId;
+            if (heroScored) {
+              battleLastKoAt = clockElapsed;
+              emitHitMarker('kill');
+              const dramaticKill =
+                wasSniperShot ||
+                Boolean(targetMeta.isBoss) ||
+                isMonsterAsset(targetMeta) ||
+                isGankMotorAsset(targetMeta);
+              if (dramaticKill && battleCfg.killCamSlowMo !== false && koPos) {
+                slowMoState = triggerSlowMo(koPos, targetMeta.isBoss ? 0.72 : 0.52);
+                cameraShake = Math.max(cameraShake, targetMeta.isBoss ? 0.55 : 0.34);
+              }
             }
             if (isMonsterAsset(targetMeta)) {
               battleStats.monsterKos += 1;
@@ -4925,7 +5012,7 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
             } else if (isGankMotorAsset(targetMeta)) {
               battleStats.gankKos += 1;
               battleStats.lastEvent = `KO ${targetMeta.name}!`;
-            } else if (shooterId === heroId || !isRobloxCharacter(targetMeta)) {
+            } else if (heroScored || !isRobloxCharacter(targetMeta)) {
               battleStats.heroKos += 1;
               battleStats.lastEvent = `KO ${targetMeta.name}!`;
             } else {
@@ -4935,10 +5022,73 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
           };
 
           const getHpScale = (targetMeta: SceneObject, targetId: string): number | undefined => {
+            if (targetMeta.isBoss) return BATTLE_BOSS_MAX_HP_SCALE;
             if (isMonsterAsset(targetMeta)) return BATTLE_MONSTER_MAX_HP_SCALE;
             if (isGankMotorAsset(targetMeta)) return BATTLE_GANK_MAX_HP_SCALE;
             if (targetId === heroId) return undefined;
             return 1;
+          };
+
+          const detonateExplosiveBarrel = (barrelId: string, shooterId: string, depth = 0) => {
+            if (depth > 4 || detonatedBarrelIds.has(barrelId)) return;
+            const bEntry = rigMap.get(barrelId);
+            if (!bEntry || !bEntry.meta.isExplosiveBarrel) return;
+            detonatedBarrelIds.add(barrelId);
+            brokenSet.add(barrelId);
+            bEntry.rig.root.visible = false;
+            bEntry.shadowDisc.visible = false;
+
+            const originPt = bEntry.rig.root.position.clone();
+            realisticVfx.emitExplosionPlume(originPt);
+            realisticVfx.emitFlame(originPt, 2.1, 1.3);
+            realisticVfx.emitSparks(originPt, 26, 1.8);
+            realisticVfx.emitSmoke(originPt, '#3f3f46', 10, 2.2, 0.9);
+            weaponFx.spawnWave(originPt, BATTLE_BARREL_BLAST_RADIUS * 1.15, 0.65, '#f97316');
+            const camD = camera.position.distanceTo(originPt);
+            cameraShake = Math.max(cameraShake, Math.max(0.18, 0.72 * Math.max(0.2, 1 - camD / 85)));
+            if (camD < 95) {
+              cur.audioEngine.playExplosion(0.85, {
+                priority: shooterId === heroId,
+                distanceScale: Math.max(0.18, 1 - camD / 100),
+              });
+            }
+
+            const nearList: Array<{ id: string; x: number; y: number; z: number }> = [];
+            rigMap.forEach((o, oid) => {
+              if (oid === barrelId || !o.rig.root.visible) return;
+              nearList.push({ id: oid, x: o.rig.root.position.x, y: o.rig.root.position.y, z: o.rig.root.position.z });
+            });
+            const hits = findChainExplosionTargets(originPt, nearList, BATTLE_BARREL_BLAST_RADIUS, barrelId);
+            for (const h of hits) {
+              const target = rigMap.get(h.id);
+              if (!target) continue;
+              if (target.meta.isExplosiveBarrel && !detonatedBarrelIds.has(h.id)) {
+                detonateExplosiveBarrel(h.id, shooterId, depth + 1);
+              } else if (isBattleCombatant(target.meta)) {
+                const bag = battleAgentMap.get(h.id);
+                if (bag && bag.respawnAt === null) {
+                  const dmgRes = applyBattleDamage(
+                    bag.hp,
+                    false,
+                    shooterId === heroId ? 1.4 * BATTLE_HERO_DAMAGE_MULT : 1.1,
+                    clockElapsed,
+                    h.id === heroId ? BATTLE_HERO_RESPAWN_SEC : BATTLE_RIVAL_RESPAWN_SEC,
+                    h.id === heroId,
+                    getHpScale(target.meta, h.id),
+                  );
+                  bag.hp = dmgRes.nextHp;
+                  bag.respawnAt = dmgRes.respawnAt;
+                  if (dmgRes.justKo) {
+                    realisticVfx.emitExplosionPlume(target.rig.root.position);
+                    recordBattleKo(target.meta, h.id, shooterId, 'TONG PELEDAK', target.rig.root.position, false);
+                  } else if (shooterId === heroId && h.id !== heroId) {
+                    emitHitMarker('hit');
+                  }
+                }
+              } else if (target.meta.interaction === 'vehicle' || target.meta.interaction === 'aircraft') {
+                applyVehicleFireDamage(h.id, shooterId === heroId ? 2.5 : 0.75);
+              }
+            }
           };
 
           const fireBattleWeapon = (
@@ -4985,10 +5135,13 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
                 origin.y + spec.muzzleOffsetY - 0.1,
                 origin.z + rZ * sideHandOffset - fZ * 1.4,
               );
-              realisticVfx.emitFlame(muzzlePos, 0.9, 0.5);
+              realisticVfx.emitFlame(muzzlePos, shooterId === heroId ? 1.35 : 0.9, 0.58);
               realisticVfx.emitSmoke(backPos, '#94a3b8', 3, 1.0, 0.45);
             } else if (spec.weaponId === 'lava_breath') {
               realisticVfx.emitFlame(muzzlePos, 1.45, 0.85);
+            } else if (shooterId === heroId) {
+              realisticVfx.emitFlame(muzzlePos, 0.72, 0.36);
+              realisticVfx.emitSparks(muzzlePos, 8, 0.82);
             } else {
               realisticVfx.emitSparks(muzzlePos, 5, 0.65);
             }
@@ -5003,6 +5156,9 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
 
             const dmgMult = shooterId === heroId ? BATTLE_HERO_DAMAGE_MULT : 1;
             const isSniperShot = spec.weaponId === 'sniper_rail';
+            if (shooterId === heroId) {
+              cameraShake = Math.max(cameraShake, isSniperShot ? 0.24 : spec.damage > 0.4 ? 0.12 : 0.06);
+            }
 
             if (spec.mode === 'beam') {
               const aimPt = computeSniperAimPoint(targetEntry.rig.root.position, isMonsterAsset(targetEntry.meta));
@@ -5015,7 +5171,7 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
               const aimVec = endPt.clone().sub(camera.position);
               const aimLen = aimVec.length();
               const aimUnit = aimLen > 0.01 ? aimVec.multiplyScalar(1 / aimLen) : new THREE.Vector3(0, 0, -1);
-              const isScopeShot = shooterId === heroId && isSniperShot && battleCfg.cameraPreset === 'sniper';
+              const isScopeShot = shooterId === heroId && isSniperShot && battleEffectiveCamPreset === 'sniper';
               const beamOrigin = isScopeShot
                 ? camera.position
                     .clone()
@@ -5024,6 +5180,14 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
                 : muzzlePos;
               weaponFx.showLaser(beamOrigin, endPt, spec.color, isSniperShot ? 0.24 : 0.22, isScopeShot);
               realisticVfx.emitSparks(endPt, isSniperShot ? 18 : 12, isSniperShot ? 1.35 : 1.0);
+              // Trigger nearby explosive barrel if beam clips close to one
+              if (shooterId === heroId || Math.random() < 0.35) {
+                rigMap.forEach((be, bid) => {
+                  if (be.meta.isExplosiveBarrel && !detonatedBarrelIds.has(bid) && be.rig.root.position.distanceTo(endPt) < 7.5) {
+                    detonateExplosiveBarrel(bid, shooterId, 0);
+                  }
+                });
+              }
               if (isBattleCombatant(targetEntry.meta)) {
                 const tBag = battleAgentMap.get(targetId);
                 if (tBag && tBag.respawnAt === null) {
@@ -5045,16 +5209,20 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
                     } else if (sfxDist < 72) {
                       cur.audioEngine.playExplosion(0.5, { priority: false, distanceScale: Math.max(0.1, 1 - sfxDist / 76) });
                     }
-                    recordBattleKo(targetEntry.meta, targetId, shooterId, shooter.meta.name);
+                    recordBattleKo(targetEntry.meta, targetId, shooterId, shooter.meta.name, endPt, isSniperShot);
+                  } else if (shooterId === heroId && targetId !== heroId) {
+                    emitHitMarker('hit');
                   }
                 }
               } else {
                 const prevStage = fireStateMap.get(targetId)?.stage;
                 applyVehicleFireDamage(targetId, Math.max(0.12, spec.damage * 0.8 * dmgMult));
+                if (shooterId === heroId) emitHitMarker('hit');
                 const nextStage = fireStateMap.get(targetId)?.stage;
                 if (prevStage !== 'exploded' && nextStage === 'exploded') {
                   battleStats.carKos += 1;
                   battleStats.lastEvent = `HANCURKAN ${targetEntry.meta.name}!`;
+                  if (shooterId === heroId) emitHitMarker('kill');
                 }
               }
               return;
@@ -5081,11 +5249,14 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
                     tBag.respawnAt = res.respawnAt;
                     if (res.justKo) {
                       realisticVfx.emitExplosionPlume(targetEntry.rig.root.position);
-                      recordBattleKo(targetEntry.meta, targetId, shooterId, shooter.meta.name);
+                      recordBattleKo(targetEntry.meta, targetId, shooterId, shooter.meta.name, targetEntry.rig.root.position, false);
+                    } else if (shooterId === heroId && targetId !== heroId) {
+                      emitHitMarker('hit');
                     }
                   }
                 } else if (spec.damage > 0) {
                   applyVehicleFireDamage(targetId, spec.damage * 0.85 * dmgMult);
+                  if (shooterId === heroId) emitHitMarker('hit');
                 }
               }
               return;
@@ -5133,6 +5304,8 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
               z: e.rig.root.position.z,
               alive,
               isMainHero: cid === heroId,
+              battleTeam: e.meta.battleTeam,
+              isBoss: e.meta.isBoss,
             });
           });
 
@@ -5168,7 +5341,8 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
             if (agent.respawnAt !== null) {
               entry.rig.root.visible = false;
               entry.shadowDisc.visible = false;
-              if (clockElapsed >= agent.respawnAt) {
+              const isWaveEnemy = battleCfg.waveMode && !isHero && entry.meta.battleTeam !== 'hero';
+              if (!isWaveEnemy && clockElapsed >= agent.respawnAt) {
                 const sp = pickRandomPatrolPoint(clockElapsed * 7.7 + id.length, arenaLimit * 0.9);
                 const gy = sampleWorldGround(cur.terrain, objs, sp.x, sp.z);
                 entry.rig.root.position.set(sp.x, gy, sp.z);
@@ -5181,7 +5355,7 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
               } else {
                 continue;
               }
-            } else if (!isHero) {
+            } else if (!isHero && entry.meta.battleTeam !== 'hero') {
               if (isMonster) monsterAliveCount += 1;
               else if (isGank) gankAliveCount += 1;
               else rivalAliveCount += 1;
@@ -5237,7 +5411,7 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
               battleHeroTargetEntry = targetEntry;
             }
 
-            const heroBracingSniper = isHero && heroSniperActive && Boolean(targetEntry) && battleCfg.cameraPreset === 'sniper';
+            const heroBracingSniper = isHero && heroSniperActive && Boolean(targetEntry) && battleEffectiveCamPreset === 'sniper';
             const cruiseSpd = isGank ? 25 : isMonster ? 15.5 : heroBracingSniper ? 1.2 : isHero ? (heroSniperActive ? 10 : 20.5) : 17.5;
             const shootRange = isHero && heroSniperActive ? Math.max(190, arenaLimit * 1.65) : isMonster ? 54 : isGank ? 50 : 52;
             const move = computeBattleMovement(
@@ -5358,6 +5532,16 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
             }
           }
 
+          if (
+            battleCfg.waveMode &&
+            !battleWaveClearedPending &&
+            clockElapsed - battleWaveStartAt > 2.2 &&
+            rivalAliveCount + monsterAliveCount + gankAliveCount === 0
+          ) {
+            battleWaveClearedPending = true;
+            cur.onWaveCleared?.(battleCfg.waveNumber ?? 1);
+          }
+
           if (clockElapsed - battleHudEmitAt >= 0.2) {
             battleHudEmitAt = clockElapsed;
             const heroBag = heroId ? battleAgentMap.get(heroId) : undefined;
@@ -5381,8 +5565,11 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
               lastEvent: battleStats.lastEvent,
               sniperActive: heroSniperActive,
               sniperDistanceM,
-              cameraPreset: cur.cameraMode === 'top' ? 'top' : (battleCfg.cameraPreset ?? 'wide'),
+              cameraPreset: battleEffectiveCamPreset,
               zoneLabel: battleCfg.activeZoneLabel,
+              battleMode: battleCfg.battleMode ?? 'ffa',
+              waveNumber: battleCfg.waveNumber ?? 1,
+              autoDirector: Boolean(battleCfg.autoDirector),
             });
           }
         }
@@ -6053,7 +6240,8 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
           const fry = battleHeroEntry.rig.root.rotation.y;
           _fwd.set(-Math.sin(fry), 0, -Math.cos(fry));
           _right.set(Math.cos(fry), 0, -Math.sin(fry));
-          const camPreset = cur.cameraMode === 'top' ? 'top' : (battleCfg?.cameraPreset ?? 'wide');
+          const camPreset = battleEffectiveCamPreset;
+          const isCloseupDirector = battleActiveDirectorAngle === 'closeup';
           const mapSz = Math.max(180, cur.terrain.size);
           let targetFov = 52;
           const posSmooth = 1 - Math.exp((isShortFrame ? -8.5 : camPreset === 'sniper' ? -12.0 : -4.2) * dt);
@@ -6061,7 +6249,7 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
           let sniperTargetSwitched = false;
           const heroSniperSightOn = Boolean(
             battleCfg?.sniperMode ||
-              battleCfg?.cameraPreset === 'sniper' ||
+              battleEffectiveCamPreset === 'sniper' ||
               getWeaponForObject(battleHeroEntry.meta).weaponId === 'sniper_rail',
           );
 
@@ -6114,7 +6302,16 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
             restoreSniperHiddenHero();
             battleLockedTargetId = null;
             battlePrevSniperTargetId = null;
-            if (isShortFrame) {
+            if (isCloseupDirector) {
+              // Dramatic KO Kill-Cam mini zoom keeping hero dead-center in 9:16 & 16:9
+              _camDesired.set(
+                fp.x - _fwd.x * 10.5 + _right.x * 2.4,
+                fp.y + 4.4,
+                fp.z - _fwd.z * 10.5 + _right.z * 2.4,
+              );
+              _lookTarget.set(fp.x, fp.y + 2.0, fp.z);
+              targetFov = isShortFrame ? 42 : 44;
+            } else if (isShortFrame) {
               // Exact 9:16 vertical Shorts lock: hero NEVER drifts out of center frame even at map corners!
               const solved = computeShortsFocusCamera(
                 { x: fp.x, y: fp.y, z: fp.z },
@@ -6140,16 +6337,16 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
               _lookTarget.set(fp.x + _fwd.x * 5.0, fp.y + 2.2, fp.z + _fwd.z * 5.0);
               targetFov = 52;
             } else {
-              // Default 16:9 'wide': panoramic view centered smoothly on the hero around the active battle zone
-              const wideH = Math.max(46, mapSz * 0.22);
-              const wideDist = Math.max(58, mapSz * 0.28);
+              // Default 16:9 'wide': dynamic mid-range drone view centered on the hero
+              const wideH = Math.max(24, mapSz * 0.12);
+              const wideDist = Math.max(36, mapSz * 0.17);
               _camDesired.set(
                 fp.x + Math.sin(battleZoneCamAngle) * wideDist,
-                Math.max(wideH, fp.y + wideH * 0.85),
+                Math.max(wideH, fp.y + wideH * 0.8),
                 fp.z + Math.cos(battleZoneCamAngle) * wideDist,
               );
               _lookTarget.set(fp.x, fp.y + 1.8, fp.z);
-              targetFov = 58;
+              targetFov = 56;
             }
           }
 
@@ -6816,6 +7013,11 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
             ) {
               realisticVfx.emitFlame(p.mesh.position, p.spec.weaponId === 'bazoka_blok' ? 0.65 : 0.35, 0.25);
             }
+          } else if (
+            (p.spec.weaponId === 'dual_mg' || p.spec.weaponId === 'twin_plasma' || p.spec.weaponId === 'harpoon_rail') &&
+            Math.random() < 0.28
+          ) {
+            realisticVfx.emitSmoke(p.mesh.position, '#cbd5e1', 1, 0.32, 0.22);
           }
 
           // Check ground hit or object hit
@@ -6890,11 +7092,13 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
                   const bag = battleAgentMap.get(oid);
                   if (bag && bag.respawnAt === null && p.spec.damage > 0) {
                     const falloff = Math.max(0.45, 1 - d / Math.max(1, p.spec.blastRadius));
-                    const hpScale = isMonsterAsset(o.meta)
-                      ? BATTLE_MONSTER_MAX_HP_SCALE
-                      : isGankMotorAsset(o.meta)
-                        ? BATTLE_GANK_MAX_HP_SCALE
-                        : undefined;
+                    const hpScale = o.meta.isBoss
+                      ? BATTLE_BOSS_MAX_HP_SCALE
+                      : isMonsterAsset(o.meta)
+                        ? BATTLE_MONSTER_MAX_HP_SCALE
+                        : isGankMotorAsset(o.meta)
+                          ? BATTLE_GANK_MAX_HP_SCALE
+                          : undefined;
                     const dmgRes = applyBattleDamage(
                       bag.hp,
                       false,
@@ -6910,6 +7114,15 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
                       realisticVfx.emitExplosionPlume(o.rig.root.position);
                       const koDist = camera.position.distanceTo(o.rig.root.position);
                       if (isHeroBlast) {
+                        battleLastKoAt = clockElapsed;
+                        cur.onHeroHitMarker?.('kill');
+                        if (
+                          (o.meta.isBoss || isMonsterAsset(o.meta) || isGankMotorAsset(o.meta)) &&
+                          battleCfg?.killCamSlowMo !== false
+                        ) {
+                          slowMoState = triggerSlowMo(o.rig.root.position, o.meta.isBoss ? 0.72 : 0.5);
+                          cameraShake = Math.max(cameraShake, o.meta.isBoss ? 0.52 : 0.32);
+                        }
                         cur.audioEngine.playExplosion(0.6, { priority: true, distanceScale: 1 });
                       } else if (koDist < 72) {
                         cur.audioEngine.playExplosion(0.5, { priority: false, distanceScale: Math.max(0.1, 1 - koDist / 76) });
@@ -6927,6 +7140,66 @@ export const SimulatorViewport = forwardRef<SimulatorViewportHandle, SimulatorVi
                         battleStats.heroKos += 1;
                         battleStats.lastEvent = `KO ${o.meta.name}!`;
                       }
+                    } else if (isHeroBlast && !o.meta.isMainVehicle && clockElapsed - battleLastHitMarkerAt >= 0.09) {
+                      battleLastHitMarkerAt = clockElapsed;
+                      cur.onHeroHitMarker?.('hit');
+                    }
+                  }
+                } else if (o.meta.isExplosiveBarrel && !detonatedBarrelIds.has(oid)) {
+                  // Chain-detonate explosive red barrel when caught in projectile blast!
+                  const barrelOrigin = o.rig.root.position.clone();
+                  detonatedBarrelIds.add(oid);
+                  brokenSet.add(oid);
+                  o.rig.root.visible = false;
+                  o.shadowDisc.visible = false;
+                  realisticVfx.emitExplosionPlume(barrelOrigin);
+                  realisticVfx.emitFlame(barrelOrigin, 2.0, 1.25);
+                  realisticVfx.emitSparks(barrelOrigin, 24, 1.75);
+                  weaponFx.spawnWave(barrelOrigin, BATTLE_BARREL_BLAST_RADIUS * 1.15, 0.65, '#f97316');
+                  cameraShake = Math.max(cameraShake, 0.55);
+                  cur.audioEngine.playExplosion(0.85, { priority: isHeroBlast, distanceScale: 1 });
+                  const nearTargets: Array<{ id: string; x: number; y: number; z: number }> = [];
+                  rigMap.forEach((no, nid) => {
+                    if (nid === oid || !no.rig.root.visible) return;
+                    nearTargets.push({ id: nid, x: no.rig.root.position.x, y: no.rig.root.position.y, z: no.rig.root.position.z });
+                  });
+                  for (const h of findChainExplosionTargets(barrelOrigin, nearTargets, BATTLE_BARREL_BLAST_RADIUS, oid)) {
+                    const nt = rigMap.get(h.id);
+                    if (!nt) continue;
+                    if (nt.meta.isExplosiveBarrel && !detonatedBarrelIds.has(h.id)) {
+                      detonatedBarrelIds.add(h.id);
+                      brokenSet.add(h.id);
+                      nt.rig.root.visible = false;
+                      nt.shadowDisc.visible = false;
+                      realisticVfx.emitExplosionPlume(nt.rig.root.position);
+                      weaponFx.spawnWave(nt.rig.root.position, BATTLE_BARREL_BLAST_RADIUS, 0.55, '#fb923c');
+                    } else if (isBattleCombatant(nt.meta)) {
+                      const nbag = battleAgentMap.get(h.id);
+                      if (nbag && nbag.respawnAt === null) {
+                        const nRes = applyBattleDamage(
+                          nbag.hp,
+                          false,
+                          isHeroBlast ? 1.2 * BATTLE_HERO_DAMAGE_MULT : 0.9,
+                          clockElapsed,
+                          nt.meta.isMainVehicle ? BATTLE_HERO_RESPAWN_SEC : BATTLE_RIVAL_RESPAWN_SEC,
+                          Boolean(nt.meta.isMainVehicle),
+                          nt.meta.isBoss ? BATTLE_BOSS_MAX_HP_SCALE : isMonsterAsset(nt.meta) ? BATTLE_MONSTER_MAX_HP_SCALE : isGankMotorAsset(nt.meta) ? BATTLE_GANK_MAX_HP_SCALE : 1,
+                        );
+                        nbag.hp = nRes.nextHp;
+                        nbag.respawnAt = nRes.respawnAt;
+                        if (nRes.justKo) {
+                          realisticVfx.emitExplosionPlume(nt.rig.root.position);
+                          if (isHeroBlast && !nt.meta.isMainVehicle) {
+                            battleLastKoAt = clockElapsed;
+                            cur.onHeroHitMarker?.('kill');
+                          }
+                          if (isMonsterAsset(nt.meta)) battleStats.monsterKos += 1;
+                          else if (isGankMotorAsset(nt.meta)) battleStats.gankKos += 1;
+                          else if (!nt.meta.isMainVehicle) battleStats.heroKos += 1;
+                        }
+                      }
+                    } else if (nt.meta.interaction === 'vehicle' || nt.meta.interaction === 'aircraft') {
+                      applyVehicleFireDamage(h.id, 1.8);
                     }
                   }
                 } else if (o.meta.interaction === 'vehicle' || o.meta.interaction === 'aircraft') {

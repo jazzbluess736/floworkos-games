@@ -110,6 +110,11 @@ export interface SceneObject {
   weaponOverride?: string;
   // Optional attachment (trailer to tractor/truck)
   hitchedToId?: string | null;
+  // Optional Mode Tempur v2 tags (backward-compatible)
+  battleTeam?: 'hero' | 'enemy';
+  isBoss?: boolean;
+  isExplosiveBarrel?: boolean;
+  isBattleProp?: boolean;
 }
 
 export interface AssetCatalogItem {

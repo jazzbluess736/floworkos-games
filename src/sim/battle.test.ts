@@ -1,26 +1,38 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BATTLE_BARREL_BLAST_RADIUS,
+  BATTLE_DISCOVER_MAX_SEC,
+  BATTLE_DISCOVER_MIN_SEC,
+  BATTLE_FOCUS_MAX_SEC,
+  BATTLE_FOCUS_MIN_SEC,
   BATTLE_HERO_DAMAGE_MULT,
   BATTLE_HERO_MAX_HP_SCALE,
   BATTLE_ZONES,
   DEFAULT_BATTLE_SETTINGS,
   applyBattleDamage,
+  buildOneClickShortConfig,
   computeAimPitch,
+  computeArenaCoverLayout,
   computeBattleArenaLimit,
   computeBattleMovement,
   computeBattleSpawnPositions,
   computeBattleZoneAnchor,
   computeShortsFocusCamera,
   computeSniperAimPoint,
+  computeWaveConfig,
+  findChainExplosionTargets,
   isBattleCombatant,
   isGankMotorAsset,
   isMonsterAsset,
   isRobloxCharacter,
+  pickAutoDirectorPreset,
   pickBattleTarget,
+  pickDirectorPhaseDuration,
   pickRandomPatrolPoint,
   pickRivalWeaponId,
   resolveBattleZone,
+  stepAutoDirectorState,
   type BattleTargetCandidate,
 } from './battle.ts';
 
@@ -307,3 +319,128 @@ test('computeShortsFocusCamera keeps main hero strictly centered at map corners 
     assert.equal(res.lookAt.z, cornerHero.z, `${preset} lookAt.z must match hero exactly`);
   }
 });
+
+test('team war prevents friendly fire and boss duel prioritizes the giant boss', () => {
+  const hero: BattleTargetCandidate = {
+    id: 'hero', assetId: 'roblox_avatar', interaction: 'character', name: 'Hero',
+    x: 0, y: 0, z: 0, alive: true, isMainHero: true, battleTeam: 'hero',
+  };
+  const ally: BattleTargetCandidate = {
+    id: 'ally_1', assetId: 'roblox_avatar', interaction: 'character', name: 'Ally',
+    x: 10, y: 0, z: 0, alive: true, isMainHero: false, battleTeam: 'hero',
+  };
+  const gank: BattleTargetCandidate = {
+    id: 'gank_1', assetId: 'gank_motor', interaction: 'vehicle', name: 'Gank',
+    x: 40, y: 0, z: 0, alive: true, isMainHero: false, battleTeam: 'enemy',
+  };
+  const boss: BattleTargetCandidate = {
+    id: 'boss_1', assetId: 'monster_titan', interaction: 'character', name: 'Boss',
+    x: 80, y: 0, z: 0, alive: true, isMainHero: false, battleTeam: 'enemy', isBoss: true,
+  };
+
+  const teamSettings = { ...DEFAULT_BATTLE_SETTINGS, active: true, battleMode: 'team' as const, targetCars: false };
+  const heroPick = pickBattleTarget(hero, [hero, ally, gank], teamSettings, 1, null, 106, true);
+  assert.equal(heroPick?.id, 'gank_1', 'Hero must never target ally in Team War');
+  const allyPick = pickBattleTarget(ally, [hero, ally, gank], teamSettings, 1, null, 106, true);
+  assert.equal(allyPick?.id, 'gank_1', 'Ally must never target hero in Team War');
+  const noEnemyLeft = pickBattleTarget(hero, [hero, ally], teamSettings, 1);
+  assert.equal(noEnemyLeft, null);
+
+  const bossSettings = { ...DEFAULT_BATTLE_SETTINGS, active: true, battleMode: 'boss' as const, targetCars: false };
+  const heroBossPick = pickBattleTarget(hero, [hero, gank, boss], bossSettings, 1, null, 106, true);
+  assert.equal(heroBossPick?.id, 'boss_1', 'Hero must prioritize Boss in 1 vs Boss mode');
+});
+
+test('auto-director alternates random Focus (5-12s) and Discover (2-4s) and cuts to closeup on KO', () => {
+  for (let i = 0; i < 40; i++) {
+    const fDur = pickDirectorPhaseDuration('focus', i * 3.17);
+    assert.ok(
+      fDur >= BATTLE_FOCUS_MIN_SEC && fDur <= BATTLE_FOCUS_MAX_SEC,
+      `Focus duration must be 5-12s, got ${fDur}`,
+    );
+    const dDur = pickDirectorPhaseDuration('discover', i * 5.23);
+    assert.ok(
+      dDur >= BATTLE_DISCOVER_MIN_SEC && dDur <= BATTLE_DISCOVER_MAX_SEC,
+      `Discover duration must be 2-4s, got ${dDur}`,
+    );
+  }
+
+  let st = stepAutoDirectorState(null, 0, 999, true, 1.2);
+  assert.equal(st.phase, 'focus');
+  assert.ok(st.durationSec >= 5 && st.durationSec <= 12);
+
+  // Mid-phase stays locked in focus (no boring rapid flip)
+  const mid = stepAutoDirectorState(st, st.phaseEndsAt - 0.5, 999, true, 2.3);
+  assert.equal(mid.phase, 'focus');
+
+  // KO triggers brief closeup override
+  const koCut = stepAutoDirectorState(st, 2.0, 0.4, true, 3.1);
+  assert.equal(koCut.angle, 'closeup');
+
+  // Expiring focus flips cleanly into discover (2-4s)
+  const disc = stepAutoDirectorState(st, st.phaseEndsAt + 0.05, 999, true, 8.7);
+  assert.equal(disc.phase, 'discover');
+  assert.equal(disc.angle, 'wide');
+  assert.ok(disc.durationSec >= 2 && disc.durationSec <= 4);
+
+  // Expiring discover flips back into focus (5-12s)
+  const backFocus = stepAutoDirectorState(disc, disc.phaseEndsAt + 0.05, 999, true, 14.2);
+  assert.equal(backFocus.phase, 'focus');
+  assert.ok(backFocus.durationSec >= 5 && backFocus.durationSec <= 12);
+
+  // Wrapper still respects KO closeup and never picks sniper without target
+  assert.equal(pickAutoDirectorPreset(10, 4, 0.4, true), 'closeup');
+  assert.notEqual(pickAutoDirectorPreset(0.5, 4, 999, false), 'sniper');
+});
+
+test('wave escalation progresses from Rivals to Ganks/Monsters to Boss and loops stronger', () => {
+  const w1 = computeWaveConfig(1);
+  const w2 = computeWaveConfig(2);
+  const w3 = computeWaveConfig(3);
+  const w6 = computeWaveConfig(6);
+
+  assert.equal(w1.spawnBoss, false);
+  assert.ok(w1.rivals >= 4 && w1.monsters === 0);
+  assert.ok(w2.ganks >= 4 && w2.monsters >= 1);
+  assert.equal(w3.spawnBoss, true);
+  assert.ok(w3.bossHpScale > 5);
+  assert.equal(w6.spawnBoss, true);
+  assert.ok(w6.bossHpScale > w3.bossHpScale);
+});
+
+test('arena cover layout stays in bounds and chain detonation finds nearby targets only', () => {
+  const anchor = computeBattleZoneAnchor('corner_ne', 106);
+  const props = computeArenaCoverLayout(anchor, 106, 2.7);
+  const barriers = props.filter((p) => p.kind === 'barrier');
+  const barrels = props.filter((p) => p.kind === 'barrel');
+  assert.equal(barriers.length, 4);
+  assert.equal(barrels.length, 6);
+  for (const p of props) {
+    assert.ok(Math.abs(p.x) <= 99 && Math.abs(p.z) <= 99);
+    assert.ok(Math.hypot(p.x - anchor.x, p.z - anchor.z) >= 8 || Math.abs(anchor.x) > 80);
+  }
+
+  const hits = findChainExplosionTargets(
+    { x: 0, y: 0, z: 0 },
+    [
+      { id: 'self', x: 0, y: 0, z: 0 },
+      { id: 'near', x: 8, y: 0, z: 4 },
+      { id: 'far', x: 30, y: 0, z: 0 },
+    ],
+    BATTLE_BARREL_BLAST_RADIUS,
+    'self',
+  );
+  assert.deepEqual(hits.map((h) => h.id), ['near']);
+});
+
+test('buildOneClickShortConfig avoids repeating last zone and picks valid settings', () => {
+  for (let i = 0; i < 20; i++) {
+    const cfg = buildOneClickShortConfig(i * 11.3, 'corner_nw');
+    assert.notEqual(cfg.zone.id, 'corner_nw');
+    assert.ok(['siang', 'sore', 'senja', 'malam'].includes(cfg.timeOfDay));
+    assert.ok(['none', 'storm', 'neon_party', 'rainbow_rain', 'snow'].includes(cfg.weatherEffect));
+    assert.ok(['ffa', 'team', 'boss'].includes(cfg.battleMode));
+    assert.ok(cfg.heroWeaponId.length > 0);
+  }
+});
+

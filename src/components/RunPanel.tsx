@@ -56,6 +56,7 @@ interface RunPanelProps {
   onSpawnMonster?: () => void;
   onSpawnGank?: () => void;
   onShuffleZone?: (zoneOverride?: BattleZoneId) => void;
+  onOneClickShort?: () => void;
 }
 
 export function RunPanel({
@@ -95,6 +96,7 @@ export function RunPanel({
   onSpawnMonster,
   onSpawnGank,
   onShuffleZone,
+  onOneClickShort,
 }: RunPanelProps) {
   const [collapsed, setCollapsed] = useState(false);
   const dragRef = useRef<{ ox: number; oy: number } | null>(null);
@@ -217,6 +219,7 @@ export function RunPanel({
               onSpawnMonster={onSpawnMonster}
               onSpawnGank={onSpawnGank}
               onShuffleZone={onShuffleZone}
+              onOneClickShort={onOneClickShort}
             />
           )}
 
