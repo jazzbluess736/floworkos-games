@@ -1,0 +1,6 @@
+{
+  "name": "FLOW-ANIMATION",
+  "description": "Studio peta 3D dan simulator kendaraan interaktif untuk desktop Linux dan web — lengkap dengan editor lanskap, lintasan otomatis (RUN), pesawat, traktor, karakter, hewan, audio mesin, multi-layer replay, dan rekam video.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
